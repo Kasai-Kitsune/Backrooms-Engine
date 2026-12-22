@@ -6,43 +6,6 @@ A small browser prototype sits on top of the engine: a 2D **Inspector** (map ove
 
 **Run it in your browser:** https://kasai-kitsune.github.io/Backrooms-Engine/
 
-The site is built by GitHub Actions and deployed from `dist/` to GitHub Pages on every push to `main` (`.github/workflows/deploy.yml`, Node 22, tests must pass first). Keep **Settings → Pages → Build and deployment → Source** set to **GitHub Actions**. If it is set to "Deploy from a branch: main", GitHub serves the raw source and the page stays blank. The build uses relative asset paths, so the same `dist/` works at a domain root or under the project path.
-
-
-## Using the engine
-
-Sketch of the main calls (not a full program; check the types for each return value):
-
-```ts
-import { World } from './src/core';
-
-const world = new World({ seed: 'prototype-1', entryMode: 'per-run' });
-
-const sc = world.getSuperChunk(2, 1);     // 128 m super-chunk: plan, dressing, links, errors, validation
-const chunk = world.getChunk(9, 5);       // 32 m chunk view with deltas applied
-const graph = world.getGraph([[0, 0]]);   // room-and-door graph, pockets included as room nodes
-const errors = world.getErrors();         // log of every placed error
-const hum = world.getSoundSources(0, 0);  // positioned 120 Hz hum per live fixture (world metres)
-
-world.updateObservation({ x: 64.5, y: 64.5, angle: 0 }); // camera: frustum + open sightlines
-world.stepUnstable();                     // one small change per unstable chunk out of sight
-world.stepUnstable(2);                    // optional cap: at most 2 changes in this call
-
-const info = world.cellAt(300, -40);      // type, room, super-chunk coordinates
-const hit = world.findTriggerWorld(info.sx, info.sy, info.ly * 128 + info.lx);
-if (hit) world.useLink(hit.linkId);       // saved as a delta
-
-world.openDoor(65, 64);
-const item = world.getChunk(3, 2).props[0];
-if (item) {
-  world.takeItem(item.id, 3, 2);
-  world.moveProp(item.id, 3, 2, item.x, item.y); // x, y are chunk-local cells
-}
-const saved = world.serializeRuntime();   // deltas + observation memory only
-```
-
-`WorldOptions`: `seed` (text or number), `entryMode: 'canonical' | 'per-run'`, `applyErrors`, `errorRateScale` (scales the error budget only), `cacheSize`.
-
 ## What is implemented
 
 | Plan item | Where | Notes |
