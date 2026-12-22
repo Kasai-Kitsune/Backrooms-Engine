@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>Backrooms Engine · plan v0.3</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23141619'/%3E%3Cpath d='M0 0h8v8H0zM8 8h8v8H8z' fill='%23e8c547'/%3E%3C/svg%3E" />
   </head>
@@ -74,6 +74,7 @@
             <div id="walkHud">
               <div id="walkHudMain"></div>
               <div class="walk-buttons">
+                <button id="walkRunBtn" type="button" class="btn small" aria-pressed="false">run: off</button>
                 <button id="walkSoundBtn" type="button" class="btn small">sound: off</button>
                 <button id="walkVhsBtn" type="button" class="btn small">VHS: off</button>
                 <button id="walkResetBtn" type="button" class="btn small">back to entry</button>
@@ -81,7 +82,16 @@
             </div>
             <div id="walkHint" class="walk-hint" hidden></div>
             <div id="toast" class="toast" hidden></div>
-            <div id="walkClickHint" class="walk-click-hint">Click the view to look around · WASD move · ← → turn · E use · Shift run</div>
+            <div id="walkTouch" class="touch-controls">
+              <div id="touchStick" class="touch-stick" aria-label="Move">
+                <div id="touchKnob" class="touch-knob"></div>
+              </div>
+              <div class="touch-actions">
+                <button id="touchRun" type="button" class="touch-btn" aria-pressed="false">RUN</button>
+                <button id="touchUse" type="button" class="touch-btn use">USE</button>
+              </div>
+            </div>
+            <div id="walkClickHint" class="walk-click-hint">Click the view to look · WASD move · ← → turn · PgUp / PgDn look up/down · E use · Shift toggles run</div>
           </div>
         </section>
 

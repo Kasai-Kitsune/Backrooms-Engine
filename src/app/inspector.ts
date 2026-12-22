@@ -332,12 +332,65 @@ export class Inspector {
 
   private bindEvents(): void {
     const c = this.canvas;
+    // Active pointers on the map. Two touches pinch-zoom (and pan) around their midpoint.
+    const pointers = new Map<number, { x: number; y: number }>();
+    let pinch: { dist: number; ppm: number; wx: number; wy: number } | null = null;
+    let pinched = false;
+
+    const beginPinch = (): void => {
+      const pts = [...pointers.values()];
+      if (pts.length < 2) {
+        pinch = null;
+        return;
+      }
+      const [a, b] = pts;
+      const rect = c.getBoundingClientRect();
+      const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+      const mx = (a.x + b.x) / 2 - rect.left;
+      const my = (a.y + b.y) / 2 - rect.top;
+      const [wx, wy] = this.worldOf(mx, my);
+      pinch = { dist, ppm: this.ppm, wx, wy };
+      pinched = true;
+    };
+
     c.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      c.setPointerCapture(e.pointerId);
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try {
+        c.setPointerCapture(e.pointerId);
+      } catch {
+        /* synthetic events have no active pointer to capture */
+      }
+      if (pointers.size >= 2) {
+        // A second finger starts a pinch; drop the single-finger drag so no click fires.
+        this.drag = null;
+        c.classList.remove('dragging');
+        beginPinch();
+        return;
+      }
       this.drag = { px: e.clientX, py: e.clientY, cx: this.cx, cy: this.cy, moved: false, id: e.pointerId };
     });
     c.addEventListener('pointermove', (e) => {
+      if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size >= 2) {
+        if (!pinch) {
+          beginPinch();
+          return;
+        }
+        const pts = [...pointers.values()];
+        const [a, b] = pts;
+        const rect = c.getBoundingClientRect();
+        const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+        const mx = (a.x + b.x) / 2 - rect.left;
+        const my = (a.y + b.y) / 2 - rect.top;
+        const ppm = Math.max(this.minZoom(), Math.min(MAX_ZOOM, pinch.ppm * (dist / pinch.dist)));
+        this.ppm = ppm;
+        // Keep the world point that started under the midpoint under the moving midpoint.
+        this.cx = pinch.wx - (mx - this.w / 2) / ppm;
+        this.cy = pinch.wy - (my - this.h / 2) / ppm;
+        this.requestDraw();
+        return;
+      }
       const rect = c.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
@@ -356,24 +409,44 @@ export class Inspector {
       this.emitHover(px, py);
     });
     const endDrag = (e: PointerEvent) => {
-      if (!this.drag || this.drag.id !== e.pointerId) return;
-      const wasClick = !this.drag.moved;
-      this.drag = null;
-      c.classList.remove('dragging');
-      if (wasClick) {
-        const rect = c.getBoundingClientRect();
-        const px = e.clientX - rect.left;
-        const py = e.clientY - rect.top;
-        this.clickAt(px, py);
-      } else {
+      pointers.delete(e.pointerId);
+      if (pointers.size < 2) pinch = null;
+      if (this.drag && this.drag.id === e.pointerId) {
+        const wasClick = !this.drag.moved;
+        this.drag = null;
+        c.classList.remove('dragging');
+        if (wasClick) {
+          const rect = c.getBoundingClientRect();
+          const px = e.clientX - rect.left;
+          const py = e.clientY - rect.top;
+          this.clickAt(px, py);
+        } else {
+          this.notifyView(false);
+        }
+        return;
+      }
+      // After a pinch, ignore the leftover finger until it lifts; notify once the map is free.
+      if (pinched && pointers.size === 0) {
+        pinched = false;
         this.notifyView(false);
       }
     };
     c.addEventListener('pointerup', endDrag);
-    c.addEventListener('pointercancel', () => {
-      this.drag = null;
-      c.classList.remove('dragging');
-    });
+    const cancelPointer = (e: PointerEvent) => {
+      pointers.delete(e.pointerId);
+      if (pointers.size < 2) pinch = null;
+      if (this.drag && this.drag.id === e.pointerId) {
+        if (this.drag.moved) this.notifyView(false);
+        this.drag = null;
+        c.classList.remove('dragging');
+      }
+      if (pointers.size === 0) {
+        if (pinched) this.notifyView(false);
+        pinched = false;
+      }
+    };
+    c.addEventListener('pointercancel', cancelPointer);
+    c.addEventListener('lostpointercapture', cancelPointer);
     c.addEventListener('pointerleave', () => {
       if (!this.drag) this.opts.onHover(null);
     });

@@ -49,6 +49,7 @@ select {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
   min-height: 0;
 }
 
@@ -59,7 +60,7 @@ select {
   align-items: center;
   gap: 18px;
   height: 50px;
-  padding: 0 16px;
+  padding: 0 max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px));
   background: linear-gradient(#14171c, #101216);
   border-bottom: 1px solid var(--line);
   flex: 0 0 auto;
@@ -367,12 +368,171 @@ main {
   min-height: 0;
   background: #000;
   overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 #walkCanvas {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   cursor: crosshair;
+  touch-action: none;
+}
+
+/* ---------------- touch controls (shown on coarse pointers or after a touch) ---------------- */
+
+.touch-controls {
+  display: none;
+}
+
+#walkWrap.touch .touch-controls {
+  display: flex;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 4;
+  padding: 14px 16px calc(14px + env(safe-area-inset-bottom, 0px));
+  padding-left: calc(16px + env(safe-area-inset-left, 0px));
+  padding-right: calc(16px + env(safe-area-inset-right, 0px));
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 12px;
+  pointer-events: none;
+}
+
+.touch-stick {
+  position: relative;
+  flex: 0 0 auto;
+  width: 132px;
+  height: 132px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.09), rgba(10, 12, 15, 0.5) 72%);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45), inset 0 0 0 10px rgba(255, 255, 255, 0.035);
+  touch-action: none;
+  pointer-events: auto;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.touch-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: rgba(232, 197, 71, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.touch-actions {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+  pointer-events: auto;
+}
+
+.touch-btn {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  background: rgba(16, 18, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  color: #e9edf2;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+.touch-btn.use {
+  background: rgba(232, 197, 71, 0.24);
+  border-color: rgba(232, 197, 71, 0.62);
+  color: var(--accent);
+}
+
+.touch-btn.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.touch-btn:active {
+  transform: scale(0.95);
+}
+
+#walkWrap.touch #walkClickHint {
+  display: none;
+}
+
+/* The bottom RUN button replaces the top-bar run toggle on touch screens. */
+#walkWrap.touch #walkRunBtn {
+  display: none;
+}
+
+#walkWrap.touch #walkHud {
+  inset: calc(8px + env(safe-area-inset-top, 0px)) calc(8px + env(safe-area-inset-right, 0px)) auto calc(8px + env(safe-area-inset-left, 0px));
+}
+
+#walkWrap.touch #walkHudMain {
+  font-size: 10px;
+  line-height: 1.45;
+  padding: 5px 7px;
+  max-width: 62%;
+}
+
+#walkWrap.touch .walk-buttons .btn {
+  min-height: 30px;
+  padding: 5px 9px;
+  font-size: 11px;
+}
+
+#walkWrap.touch .walk-hint {
+  bottom: 178px;
+}
+
+@media (max-height: 520px) {
+  .touch-stick {
+    width: 106px;
+    height: 106px;
+  }
+  .touch-knob {
+    width: 44px;
+    height: 44px;
+  }
+  .touch-btn {
+    width: 58px;
+    height: 58px;
+    font-size: 11px;
+  }
+  #walkWrap.touch .walk-hint {
+    bottom: 138px;
+  }
+  /* A phone in landscape gives the walk view the full width. */
+  body.mode-walk #sidePanel {
+    display: none;
+  }
+}
+
+@media (max-width: 600px) {
+  #walkHud {
+    inset: 6px 6px auto 6px;
+    gap: 6px;
+  }
+  .walk-buttons {
+    gap: 4px;
+  }
 }
 
 #crosshair {
@@ -506,7 +666,10 @@ main {
   border-radius: 8px;
   padding: 7px 14px;
   pointer-events: none;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: center;
+  width: max-content;
+  max-width: calc(100% - 24px);
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
 }
 
@@ -891,7 +1054,14 @@ main {
   }
   #topbar {
     height: auto;
-    padding: 8px 12px;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
     flex-wrap: wrap;
+  }
+  /* On small screens the walk view takes the full pane; the panel is for the map. */
+  body.mode-walk #sidePanel {
+    display: none;
+  }
+  body.mode-walk #topbar {
+    gap: 8px 12px;
   }
 }

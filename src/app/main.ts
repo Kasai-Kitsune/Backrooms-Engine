@@ -561,7 +561,7 @@ function renderWalkPanel(): void {
         <div class="sec-title">Position</div>
         <dl class="kv">
           ${kvRow('space', s.space === 'pocket' ? `pocket ${esc(s.pocketId)} · ${s.pocketSize}×${s.pocketSize} m · ${s.pocketRooms} rooms` : 'endless world')}
-          ${kvRow('position', `${fmt(s.x, 2)}, ${fmt(s.y, 2)} m · facing ${fmt((s.angle * 180) / Math.PI, 0)}°`)}
+          ${kvRow('position', `${fmt(s.x, 2)}, ${fmt(s.y, 2)} m · facing ${fmt((s.angle * 180) / Math.PI, 0)}° · pitch ${fmt((s.pitch * 180) / Math.PI, 0)}°`)}
           ${kvRow('cell', `${s.gx}, ${s.gy}`)}
           ${s.space === 'world' ? kvRow('chunk', `${s.cx}, ${s.cy} · ${s.chunkStable ? 'stable' : '<span style="color:var(--amber)">unstable</span>'}`) : ''}
           ${s.space === 'world' ? kvRow('super-chunk', `${s.sx}, ${s.sy} · depth ${s.copyDepth}`) : ''}
@@ -588,9 +588,11 @@ function renderWalkPanel(): void {
       <div class="sec">
         <div class="sec-title">Controls</div>
         <dl class="kv">
-          ${kvRow('move', 'W A S D or ↑ ↓ · Shift runs')}
-          ${kvRow('turn', 'mouse (click the view) or ← →')}
-          ${kvRow('use', 'E on a link socket or pocket return')}
+          ${kvRow('move', 'W A S D, ↑ ↓ or left stick')}
+          ${kvRow('turn', 'mouse (click the view), ← → or drag the view')}
+          ${kvRow('look', 'mouse up / down, drag or PageUp / PageDown')}
+          ${kvRow('run', 'Shift toggles run · RUN button')}
+          ${kvRow('use', 'E or USE on a link socket or pocket return')}
           ${kvRow('toggles', 'V = VHS filter')}
         </dl>
         <p class="muted" style="margin-top:8px">The walker updates observation memory every frame and steps the unstable zone every 2.4 s. Walk away from a room you have seen and a hidden unstable chunk may shift by one small thing.</p>
@@ -670,10 +672,13 @@ function setMode(next: Mode): void {
   tabWalk.setAttribute('aria-selected', String(mode === 'walk'));
   mapPane.hidden = mode !== 'map';
   walkPane.hidden = mode !== 'walk';
+  document.body.classList.toggle('mode-walk', mode === 'walk');
   if (mode === 'walk') {
     inspector.setActive(false);
     renderPanel();
     walk.start();
+    // Return keyboard focus to the page so Shift toggles sprint right after clicking the Walk tab.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   } else {
     walk.stop();
     inspector.setActive(true);
@@ -751,14 +756,17 @@ gridToggle.addEventListener('change', () => {
 entryBtn.addEventListener('click', () => inspector.centerOnEntry());
 
 walkSoundBtn.addEventListener('click', async () => {
+  walkSoundBtn.blur();
   await walk.toggleSound();
 });
 
 walkVhsBtn.addEventListener('click', () => {
+  walkVhsBtn.blur();
   walk.setVhs(!walk.vhs);
 });
 
 walkResetBtn.addEventListener('click', () => {
+  walkResetBtn.blur();
   walk.setWorld(world);
   renderPanel();
 });

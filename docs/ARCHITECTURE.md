@@ -83,8 +83,8 @@ Dressing emits one `SoundSource` per live fixture (kind `hum`, 120 Hz, gain 1 or
 | File | Role |
 | --- | --- |
 | `src/app/main.ts` | State, top bar, mode switch, side panel rendering, graph/runtime export, wiring. |
-| `src/app/inspector.ts` | Canvas map: cached Uint32 super-chunk tiles per overlay (at most 4 new tiles per frame), batched vector markers, pan/zoom/select, debounced view callback that drives observation memory. Missing plans draw as placeholders, never generated in the draw loop. |
-| `src/app/walk.ts` | Software raycaster (320 columns, DDA walls, floor/ceiling casting with zbuffer, billboard sprites), movement and collision, triggers and pockets, observation + capped unstable stepping, HUD. Uses a 3x3 grid of prepared plans, integer hashes, dirty-flag rendering and per-fixture flicker pools. |
+| `src/app/inspector.ts` | Canvas map: cached Uint32 super-chunk tiles per overlay (at most 4 new tiles per frame), batched vector markers, pan/zoom/select (wheel zoom, two-finger pinch zoom and pan on touch), debounced view callback that drives observation memory. Missing plans draw as placeholders, never generated in the draw loop. |
+| `src/app/walk.ts` | Software raycaster (320 columns, DDA walls, floor/ceiling casting with zbuffer, billboard sprites, y-shear pitch for look up/down), movement and collision, sprint toggle, triggers and pockets, observation + capped unstable stepping, HUD. Input: pointer lock mouse look (yaw + pitch), drag look fallback, arrow keys, and touch virtual controls (stick, look drag, RUN / USE buttons). Uses a 3x3 grid of prepared plans, integer hashes, dirty-flag rendering and per-fixture flicker pools. |
 | `src/app/scLoader.ts` | Background super-chunk loader: worker pool, priority queues per view (`walk`, `inspector`), ready cache, LRU, main-thread fallback when workers are unavailable. |
 | `src/app/sc.worker.ts` | Worker entry: builds one `World` from the shared options and returns its plans. |
 | `src/app/audio.ts` | WebAudio 120 Hz hum with four positional voices, buzz/flicker modulation and a brown-noise bed. |

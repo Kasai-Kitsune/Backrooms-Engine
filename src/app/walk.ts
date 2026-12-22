@@ -38,6 +38,7 @@ export interface WalkStatus {
   x: number;
   y: number;
   angle: number;
+  pitch: number;
   gx: number;
   gy: number;
   sx?: number;
@@ -107,6 +108,14 @@ const EYE = 1.62;
 const NOMINAL_CEIL = 2.8;
 const FOV = (75 * Math.PI) / 180;
 const MAX_DIST = 42;
+
+// Look up/down uses a horizon shear (fast and stable). Limit pitch to about 45 degrees so the
+// shift stays plausible for the 75 degree field of view, and never feels locked.
+const PITCH_LIMIT = 0.8;
+const MOUSE_SENS = 0.0023;
+const TOUCH_LOOK_SENS = 0.0042;
+const KEY_LOOK_RATE = 1.5;
+const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
 
 const hex = (s: string): RGB => {
   const h = s.replace('#', '');
@@ -193,6 +202,7 @@ export class WalkMode {
   private px = 64.5;
   private py = 64.5;
   private angle = 0;
+  private pitch = 0;
   private running = false;
   private raf = 0;
   private lastT = 0;
@@ -202,6 +212,15 @@ export class WalkMode {
 
   private keys = new Set<string>();
   private locked = false;
+  private sprint = false;
+  private lookPointer: number | null = null;
+  private lastLookX = 0;
+  private lastLookY = 0;
+  private lastTouchAt = -1e9;
+  private stickPointer: number | null = null;
+  private joyFwd = 0;
+  private joyStrafe = 0;
+  private touchTipShown = false;
   private audio = new HumAudio();
   vhs = false;
 
@@ -242,6 +261,11 @@ export class WalkMode {
   private statusTimer = 0;
   private toastTimer = 0;
   private ro: ResizeObserver;
+  private touchStick: HTMLElement | null;
+  private touchKnob: HTMLElement | null;
+  private touchUse: HTMLButtonElement | null;
+  private touchRun: HTMLButtonElement | null;
+  private walkRunBtn: HTMLButtonElement | null;
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -256,6 +280,11 @@ export class WalkMode {
     if (!ctx) throw new Error('2D canvas not available');
     this.ctx = ctx;
     this.world = worldIn;
+    this.touchStick = document.getElementById('touchStick');
+    this.touchKnob = document.getElementById('touchKnob');
+    this.touchUse = document.getElementById('touchUse') as HTMLButtonElement | null;
+    this.touchRun = document.getElementById('touchRun') as HTMLButtonElement | null;
+    this.walkRunBtn = document.getElementById('walkRunBtn') as HTMLButtonElement | null;
     const dummy: FamColors = {
       wall: [60, 60, 60],
       floor: [40, 40, 40],
@@ -315,6 +344,9 @@ export class WalkMode {
     this.px = spawn.x;
     this.py = spawn.y;
     this.angle = spawn.angle;
+    this.pitch = 0;
+    this.setSprint(false);
+    this.resetStick();
     this.trigger = null;
     this.triggerLabel = null;
     this.pocketReturn = false;
@@ -334,9 +366,18 @@ export class WalkMode {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onBlur);
+    window.addEventListener('pointerdown', this.onPointerDetect, true);
     document.addEventListener('pointerlockchange', this.onLockChange);
     this.canvas.addEventListener('mousemove', this.onMouseMove);
     this.canvas.addEventListener('click', this.onCanvasClick);
+    this.canvas.addEventListener('pointerdown', this.onCanvasPointerDown);
+    this.canvas.addEventListener('pointermove', this.onCanvasPointerMove);
+    this.canvas.addEventListener('pointerup', this.onCanvasPointerEnd);
+    this.canvas.addEventListener('pointercancel', this.onCanvasPointerEnd);
+    this.canvas.addEventListener('lostpointercapture', this.onCanvasPointerEnd);
+    this.canvas.addEventListener('contextmenu', this.onContextMenu);
+    this.bindControls();
+    this.detectTouchLayout();
     this.dirty = true;
     this.issueWanted();
     this.lastT = performance.now();
@@ -350,10 +391,18 @@ export class WalkMode {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);
+    window.removeEventListener('pointerdown', this.onPointerDetect, true);
     document.removeEventListener('pointerlockchange', this.onLockChange);
     this.canvas.removeEventListener('mousemove', this.onMouseMove);
     this.canvas.removeEventListener('click', this.onCanvasClick);
-    this.keys.clear();
+    this.canvas.removeEventListener('pointerdown', this.onCanvasPointerDown);
+    this.canvas.removeEventListener('pointermove', this.onCanvasPointerMove);
+    this.canvas.removeEventListener('pointerup', this.onCanvasPointerEnd);
+    this.canvas.removeEventListener('pointercancel', this.onCanvasPointerEnd);
+    this.canvas.removeEventListener('lostpointercapture', this.onCanvasPointerEnd);
+    this.canvas.removeEventListener('contextmenu', this.onContextMenu);
+    this.unbindControls();
+    this.resetInputs();
     this.loader?.clearWanted('walk');
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.audio.update([], { x: this.px, y: this.py, angle: this.angle });
@@ -387,6 +436,83 @@ export class WalkMode {
     }
   }
 
+  /** Sprint is a toggle: press Shift (or RUN) once to run, again to walk. */
+  toggleSprint(): void {
+    this.setSprint(!this.sprint);
+  }
+
+  private setSprint(on: boolean): void {
+    if (this.sprint === on) return;
+    this.sprint = on;
+    this.syncSprintUI();
+    this.dirty = true;
+  }
+
+  private syncSprintUI(): void {
+    const on = this.sprint;
+    if (this.walkRunBtn) {
+      this.walkRunBtn.textContent = `run: ${on ? 'on' : 'off'}`;
+      this.walkRunBtn.classList.toggle('on', on);
+      this.walkRunBtn.setAttribute('aria-pressed', String(on));
+    }
+    if (this.touchRun) {
+      this.touchRun.classList.toggle('on', on);
+      this.touchRun.setAttribute('aria-pressed', String(on));
+    }
+  }
+
+  private resetInputs(): void {
+    this.keys.clear();
+    this.lookPointer = null;
+    this.resetStick();
+    this.setSprint(false);
+    this.dirty = true;
+  }
+
+  /* Control buttons and the stick are bound only while walk mode is active. */
+
+  private onTouchUse = (): void => {
+    this.interact();
+    this.touchUse?.blur();
+    this.dirty = true;
+  };
+
+  private onTouchRun = (): void => {
+    this.toggleSprint();
+    this.touchRun?.blur();
+  };
+
+  private onWalkRun = (): void => {
+    this.toggleSprint();
+    this.walkRunBtn?.blur();
+  };
+
+  private bindControls(): void {
+    this.touchUse?.addEventListener('click', this.onTouchUse);
+    this.touchRun?.addEventListener('click', this.onTouchRun);
+    this.walkRunBtn?.addEventListener('click', this.onWalkRun);
+    if (this.touchStick) {
+      this.touchStick.addEventListener('pointerdown', this.onStickDown);
+      this.touchStick.addEventListener('pointermove', this.onStickMove);
+      this.touchStick.addEventListener('pointerup', this.onStickUp);
+      this.touchStick.addEventListener('pointercancel', this.onStickUp);
+      this.touchStick.addEventListener('lostpointercapture', this.onStickUp);
+    }
+  }
+
+  private unbindControls(): void {
+    this.touchUse?.removeEventListener('click', this.onTouchUse);
+    this.touchRun?.removeEventListener('click', this.onTouchRun);
+    this.walkRunBtn?.removeEventListener('click', this.onWalkRun);
+    if (this.touchStick) {
+      this.touchStick.removeEventListener('pointerdown', this.onStickDown);
+      this.touchStick.removeEventListener('pointermove', this.onStickMove);
+      this.touchStick.removeEventListener('pointerup', this.onStickUp);
+      this.touchStick.removeEventListener('pointercancel', this.onStickUp);
+      this.touchStick.removeEventListener('lostpointercapture', this.onStickUp);
+    }
+  }
+
   private resize(): void {
     const rect = this.wrap.getBoundingClientRect();
     if (rect.width < 8 || rect.height < 8) return;
@@ -414,6 +540,7 @@ export class WalkMode {
       x: this.px,
       y: this.py,
       angle: this.angle,
+      pitch: this.pitch,
       gx,
       gy,
       roomId: -1,
@@ -474,6 +601,22 @@ export class WalkMode {
 
   private renderHud(s: WalkStatus): void {
     const lines: string[] = [];
+    if (this.touchActive()) {
+      // Touch screens get a short readout so the view stays visible on small phones.
+      if (s.space === 'pocket') {
+        lines.push(`<span class="k">POCKET</span> ${s.pocketSize}×${s.pocketSize} m · ${s.pocketRooms} rooms`);
+        lines.push(`pos ${s.x.toFixed(1)}, ${s.y.toFixed(1)} · room ${s.roomFn}`);
+        lines.push(`hum <span class="k">${this.nearby.live}</span>/${this.nearby.dead}`);
+      } else {
+        lines.push(`<span class="k">SC</span> ${s.sx ?? '—'},${s.sy ?? '—'} · chunk ${s.cx ?? '—'},${s.cy ?? '—'}`);
+        lines.push(`${s.kit} · hum <span class="k">${s.liveFixtures}</span>/${s.deadFixtures}`);
+        lines.push(`pos ${s.x.toFixed(1)}, ${s.y.toFixed(1)} · ${s.roomFn}${s.roomId >= 0 ? ` #${s.roomId}` : ''}${s.ceiling ? ` · ${s.ceiling.toFixed(1)} m` : ''}`);
+        if (s.nearbyErrors > 0) lines.push(`<span class="bad">${s.nearbyErrors} error${s.nearbyErrors === 1 ? '' : 's'} near</span>`);
+        if (s.pendingUnstable > 0) lines.push(`<span class="warn">${s.pendingUnstable} unstable due</span>`);
+      }
+      this.hudEl.innerHTML = lines.join('\n');
+      return;
+    }
     if (s.space === 'pocket') {
       lines.push(`<span class="k">POCKET</span> ${s.pocketSize}×${s.pocketSize} m · ${s.pocketRooms} rooms · kit ${s.kit}`);
       lines.push(`pos ${s.x.toFixed(1)}, ${s.y.toFixed(1)} · cell ${s.gx},${s.gy} · room ${s.roomFn}${s.ceiling ? ` · ceil ${s.ceiling.toFixed(1)} m` : ''}`);
@@ -512,10 +655,16 @@ export class WalkMode {
   private onKeyDown = (e: KeyboardEvent): void => {
     if (this.isTyping(e)) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'PageUp', 'PageDown'].includes(e.key)) e.preventDefault();
+    if (e.repeat) return;
+    if (k === 'Shift') {
+      // Shift+Tab (focus navigation) and modifier chords must not toggle sprint.
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && tag !== 'BUTTON' && tag !== 'A') this.toggleSprint();
+      return;
+    }
     this.keys.add(k);
     this.dirty = true;
-    if (e.repeat) return;
     if (k === 'e') this.interact();
     if (k === 'v') this.setVhs(!this.vhs);
   };
@@ -527,11 +676,51 @@ export class WalkMode {
   };
 
   private onBlur = (): void => {
-    this.keys.clear();
-    this.dirty = true;
+    this.resetInputs();
+  };
+
+  private onContextMenu = (e: Event): void => {
+    e.preventDefault();
+  };
+
+  /** Coarse pointers get touch controls at once; any real touch also switches them on. */
+  private detectTouchLayout(): void {
+    let coarse = false;
+    try {
+      coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    } catch {
+      coarse = false;
+    }
+    if (coarse) this.enableTouchUI(false);
+  }
+
+  /** Single source of truth for the touch layout: the wrap's `touch` class. */
+  private touchActive(): boolean {
+    return this.wrap.classList.contains('touch');
+  }
+
+  private enableTouchUI(showTip: boolean): void {
+    const changed = !this.touchActive();
+    this.wrap.classList.add('touch');
+    if (changed) {
+      // Recompute the trigger hint so it names the USE button instead of E.
+      this.lastCellKey = '';
+      this.lastHintShown = '';
+      this.dirty = true;
+    }
+    if (showTip && !this.touchTipShown) {
+      this.touchTipShown = true;
+      this.toast('Drag the view to look · stick moves · RUN toggles sprint · USE interacts', 4200);
+    }
+  }
+
+  private onPointerDetect = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') this.enableTouchUI(!this.touchTipShown);
   };
 
   private onCanvasClick = (): void => {
+    // A tap on a touch screen must not try to lock the pointer.
+    if (performance.now() - this.lastTouchAt < 800) return;
     if (document.pointerLockElement !== this.canvas) {
       try {
         const res = this.canvas.requestPointerLock() as unknown as Promise<void> | undefined;
@@ -550,9 +739,104 @@ export class WalkMode {
 
   private onMouseMove = (e: MouseEvent): void => {
     if (!this.locked) return;
-    this.angle += e.movementX * 0.0023;
+    this.angle += e.movementX * MOUSE_SENS;
+    this.pitch = clamp(this.pitch - e.movementY * MOUSE_SENS, -PITCH_LIMIT, PITCH_LIMIT);
     this.dirty = true;
   };
+
+  /* Drag-to-look fallback (touch, or a mouse when pointer lock is not active). */
+
+  private onCanvasPointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') this.lastTouchAt = performance.now();
+    if (e.pointerType === 'mouse' && (this.locked || e.button !== 0)) return;
+    if (this.lookPointer !== null) return;
+    this.lookPointer = e.pointerId;
+    this.lastLookX = e.clientX;
+    this.lastLookY = e.clientY;
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  private onCanvasPointerMove = (e: PointerEvent): void => {
+    if (e.pointerId !== this.lookPointer || this.locked) return;
+    const dx = e.clientX - this.lastLookX;
+    const dy = e.clientY - this.lastLookY;
+    this.lastLookX = e.clientX;
+    this.lastLookY = e.clientY;
+    if (dx === 0 && dy === 0) return;
+    const sens = e.pointerType === 'touch' ? TOUCH_LOOK_SENS : MOUSE_SENS;
+    this.angle += dx * sens;
+    this.pitch = clamp(this.pitch - dy * sens, -PITCH_LIMIT, PITCH_LIMIT);
+    this.dirty = true;
+  };
+
+  private onCanvasPointerEnd = (e: PointerEvent): void => {
+    if (e.pointerId !== this.lookPointer) return;
+    this.lookPointer = null;
+    try {
+      this.canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  /* Virtual stick (left thumb) and look drag (right thumb anywhere on the view). */
+
+  private onStickDown = (e: PointerEvent): void => {
+    if (!this.touchStick || this.stickPointer !== null) return;
+    this.stickPointer = e.pointerId;
+    try {
+      this.touchStick.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    this.updateStick(e.clientX, e.clientY);
+    e.preventDefault();
+  };
+
+  private onStickMove = (e: PointerEvent): void => {
+    if (e.pointerId !== this.stickPointer) return;
+    this.updateStick(e.clientX, e.clientY);
+    e.preventDefault();
+  };
+
+  private onStickUp = (e: PointerEvent): void => {
+    if (e.pointerId !== this.stickPointer) return;
+    this.resetStick();
+  };
+
+  private updateStick(clientX: number, clientY: number): void {
+    const base = this.touchStick;
+    if (!base) return;
+    const rect = base.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const max = Math.max(8, rect.width / 2 - 8);
+    let dx = (clientX - cx) / max;
+    let dy = (clientY - cy) / max;
+    const len = Math.hypot(dx, dy);
+    if (len > 1) {
+      dx /= len;
+      dy /= len;
+    }
+    this.joyStrafe = dx;
+    this.joyFwd = -dy;
+    if (this.touchKnob) {
+      const travel = Math.max(4, rect.width / 2 - 28);
+      this.touchKnob.style.transform = `translate(-50%, -50%) translate(${(dx * travel).toFixed(1)}px, ${(dy * travel).toFixed(1)}px)`;
+    }
+    this.dirty = true;
+  }
+
+  private resetStick(): void {
+    this.stickPointer = null;
+    this.joyFwd = 0;
+    this.joyStrafe = 0;
+    if (this.touchKnob) this.touchKnob.style.transform = 'translate(-50%, -50%)';
+  }
 
   /* ---------------- space helpers ---------------- */
 
@@ -852,6 +1136,7 @@ export class WalkMode {
     const cell = p.arriveCell;
     this.px = (cell % p.size) + 0.5;
     this.py = Math.floor(cell / p.size) + 0.5;
+    this.pitch = 0;
     this.activeLinkId = linkId;
     this.trigger = null;
     this.triggerLabel = null;
@@ -874,6 +1159,7 @@ export class WalkMode {
     const [wx, wy] = this.cellCenterWorld(sx, sy, localCell);
     this.px = wx;
     this.py = wy;
+    this.pitch = 0;
     this.gridSx = NaN;
     this.gridSy = NaN;
     this.prepGrid.fill(null);
@@ -927,9 +1213,10 @@ export class WalkMode {
       this.trigger = tr;
       if (tr) {
         const dest = tr.destSpace.kind === 'pocket' ? `pocket ${tr.link.b.pocketId?.split(':').slice(-1)[0] ?? ''}` : 'another room';
+        const useKey = this.touchActive() ? 'USE' : 'E';
         this.triggerLabel = tr.link.taggedError
-          ? `E · use corrupted ${tr.link.kind} → ${dest}`
-          : `E · ${tr.link.kind === 'stairs' ? `climb ${tr.link.flights ?? 1} flight${(tr.link.flights ?? 1) > 1 ? 's' : ''}` : `use ${tr.link.kind}`} → ${dest}`;
+          ? `${useKey} · use corrupted ${tr.link.kind} → ${dest}`
+          : `${useKey} · ${tr.link.kind === 'stairs' ? `climb ${tr.link.flights ?? 1} flight${(tr.link.flights ?? 1) > 1 ? 's' : ''}` : `use ${tr.link.kind}`} → ${dest}`;
       } else {
         this.triggerLabel = null;
       }
@@ -942,7 +1229,7 @@ export class WalkMode {
       const back = p.returnCells.includes(cell);
       this.pocketReturn = back;
       this.trigger = null;
-      this.triggerLabel = back ? 'E · return to the world' : null;
+      this.triggerLabel = back ? `${this.touchActive() ? 'USE' : 'E'} · return to the world` : null;
     }
     this.syncHint();
   }
@@ -984,15 +1271,25 @@ export class WalkMode {
       this.angle += turn * 2.15 * dt;
       this.dirty = true;
     }
+    let look = 0;
+    if (k.has('PageUp')) look += 1;
+    if (k.has('PageDown')) look -= 1;
+    if (look) {
+      this.pitch = clamp(this.pitch + look * KEY_LOOK_RATE * dt, -PITCH_LIMIT, PITCH_LIMIT);
+      this.dirty = true;
+    }
 
-    let fwd = 0;
-    let strafe = 0;
+    let fwd = this.joyFwd;
+    let strafe = this.joyStrafe;
     if (k.has('w') || k.has('ArrowUp')) fwd += 1;
     if (k.has('s') || k.has('ArrowDown')) fwd -= 1;
     if (k.has('d')) strafe += 1;
     if (k.has('a')) strafe -= 1;
-    const run = k.has('Shift');
-    const speed = run ? 5.4 : 3.0;
+    if (fwd > 1) fwd = 1;
+    else if (fwd < -1) fwd = -1;
+    if (strafe > 1) strafe = 1;
+    else if (strafe < -1) strafe = -1;
+    const speed = this.sprint ? 5.4 : 3.0;
 
     const dirX = Math.cos(this.angle);
     const dirY = Math.sin(this.angle);
@@ -1256,7 +1553,7 @@ export class WalkMode {
     const planeX = -dirY * tanHalf;
     const planeY = dirX * tanHalf;
     const f = W / 2 / tanHalf;
-    const horizon = H / 2 + this.bob;
+    const horizon = H / 2 + this.bob + Math.tan(this.pitch) * f;
     const fog = (d: number): number => 1 / (1 + d * d * 0.0045);
     const pools = this.pools;
 
