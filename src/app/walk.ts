@@ -1,5 +1,15 @@
 // Walk prototype: first-person software raycaster on the 1 m grid. It consumes the same public API
 // as any game would: chunk views, cell queries, triggers, deltas and observation memory.
+//
+// Performance notes:
+// - Super-chunks near the player come from background workers (ScLoader); the engine's World
+//   adopts them. The player's own super-chunk is loaded synchronously on spawn and pocket return.
+//   Neighbour plans are treated as solid dark until they arrive, so a frame never waits on one.
+// - Floor, ceiling and wall shading use integer hashes and fixed-point colour maths; no sines
+//   and no Map lookups per pixel.
+// - Flicker is per fixture: one lamp drops out and dims its own light pool (about 6 m). There is
+//   no global flicker multiplier, so the whole screen never flashes.
+// - While nothing moves, the view redraws only a few times a second (flicker and audio stay alive).
 import {
   World,
   floorDiv,
@@ -14,6 +24,7 @@ import {
 } from '../core/index';
 import { HumAudio, type AudioVoice } from './audio';
 import { FUNCTION_SHORT } from './inspector';
+import type { ScLoader } from './scLoader';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -108,6 +119,16 @@ const hashNum = (x: number): number => {
   return v - Math.floor(v);
 };
 
+/** Fast integer hash in [0, 1). Replaces sine hashes in the per-pixel paths. */
+const ihash = (x: number, y: number): number => {
+  let h = Math.imul(x | 0, 0x27d4eb2d) ^ Math.imul(y | 0, 0x165667b1);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+};
+
 const PROP_PALETTE: RGB[] = [
   [150, 128, 96],
   [122, 106, 86],
@@ -135,7 +156,16 @@ const propColor = (defId: string): RGB => {
 };
 
 // Rooms stay bright and flat; dead or missing fixtures only take the edge off.
-const LIGHT_WEIGHTS: Record<LightState, number> = { steady: 1, buzz: 0.95, flicker: 0.84, dead: 0.42 };
+// Flicker keeps a high base because a dark lamp dims only its own pool of light (see flickerLit).
+const LIGHT_WEIGHTS: Record<LightState, number> = { steady: 1, buzz: 0.95, flicker: 0.94, dead: 0.42 };
+
+// Per-fixture flicker: every flickering lamp drops out on its own clock (about 7.5 steps per
+// second, dark 12% of the time) and dims only a small pool about its own footprint. Most lamps
+// are lit at any moment, so the room keeps its light and the screen never flashes as a whole.
+const FLICKER_RATE = 7.5;
+const FLICKER_OFF = 0.12;
+const FLICKER_R2 = 7.3;
+const FLICKER_STRENGTH = 0.42;
 
 /** Numeric key for a delta grid override cell (supports negative world coordinates). */
 const OV_STRIDE = 1 << 22;
@@ -176,30 +206,37 @@ export class WalkMode {
   private audio = new HumAudio();
   vhs = false;
 
-  // world streaming near the player
-  private grid: Array<SuperChunk | null> = [];
+  // Super-chunks near the player. Plans arrive from background workers (ScLoader); the 3x3 grid
+  // around the player's super-chunk is prepared for the raycaster.
+  private loader: ScLoader | null = null;
+  private preps = new Map<string, Prepared>();
+  private prepCache = new WeakMap<SuperChunk, Prepared>();
   private gridSx = NaN;
   private gridSy = NaN;
-  private prepCache = new WeakMap<SuperChunk, Prepared>();
+  private prepGrid: Array<Prepared | null> = [null, null, null, null, null, null, null, null, null];
   private currentSC: SuperChunk | null = null;
   private currentPrep: Prepared | null = null;
   private pocketPrep: Prepared | null = null;
   private voidPrep: Prepared;
+  private brightScKey = '';
 
   private overrides = new Map<number, { type: number; roomId: number }>();
-  private bright = new Map<number, number>();
-  private flickerRooms = new Set<number>();
-  private flickerOn = true;
-  private flickerMul = 1;
+  /** Per-room base brightness for the current super-chunk, indexed by room id. */
+  private bright = new Float32Array(0);
+  /** Flickering fixtures that are dark this frame: local light pools, not a screen-wide flash. */
+  private pools: Array<{ x: number; y: number; r2: number; strength: number }> = [];
 
   private trigger: TriggerResult | null = null;
   private triggerLabel: string | null = null;
   private pocketReturn = false;
   private activeLinkId: string | null = null;
   private lastCellKey = '';
+  private lastHintShown = '';
   private announced = new Set<string>();
   private nearby = { errors: 0, links: 0, live: 0, dead: 0 };
 
+  private dirty = true;
+  private lastRenderT = -1;
   private obsTimer = 0;
   private stepTimer = 0;
   private statusTimer = 0;
@@ -251,18 +288,30 @@ export class WalkMode {
   setWorld(world: World): void {
     this.world = world;
     this.prepCache = new WeakMap();
-    this.grid = [];
+    this.preps.clear();
     this.gridSx = NaN;
     this.gridSy = NaN;
+    this.prepGrid.fill(null);
+    this.currentSC = null;
+    this.currentPrep = null;
+    this.brightScKey = '';
     this.announced.clear();
     this.resetToSpawn();
     this.callbacksStatus();
+  }
+
+  setLoader(loader: ScLoader | null): void {
+    this.loader = loader;
+    if (!loader) return;
+    loader.subscribe((sc) => this.onScReady(sc));
   }
 
   private resetToSpawn(): void {
     const spawn = this.world.getSpawn();
     this.space = { kind: 'world' };
     this.pocketPrep = null;
+    this.currentPrep = null;
+    this.currentSC = null;
     this.px = spawn.x;
     this.py = spawn.y;
     this.angle = spawn.angle;
@@ -273,6 +322,8 @@ export class WalkMode {
     this.lastCellKey = '';
     this.gridSx = NaN;
     this.gridSy = NaN;
+    this.prepGrid.fill(null);
+    this.dirty = true;
     this.ensureGrid(Math.floor(this.px), Math.floor(this.py));
   }
 
@@ -286,6 +337,8 @@ export class WalkMode {
     document.addEventListener('pointerlockchange', this.onLockChange);
     this.canvas.addEventListener('mousemove', this.onMouseMove);
     this.canvas.addEventListener('click', this.onCanvasClick);
+    this.dirty = true;
+    this.issueWanted();
     this.lastT = performance.now();
     this.loop(this.lastT);
   }
@@ -301,6 +354,7 @@ export class WalkMode {
     this.canvas.removeEventListener('mousemove', this.onMouseMove);
     this.canvas.removeEventListener('click', this.onCanvasClick);
     this.keys.clear();
+    this.loader?.clearWanted('walk');
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.audio.update([], { x: this.px, y: this.py, angle: this.angle });
     this.audio.setPaused(true);
@@ -319,6 +373,7 @@ export class WalkMode {
       btn.textContent = `sound: ${on ? 'on' : 'off'}`;
       btn.classList.toggle('on', on);
     }
+    this.dirty = true;
     return on;
   }
 
@@ -345,6 +400,7 @@ export class WalkMode {
     this.img = this.ctx.createImageData(W, H);
     this.buf = new Uint32Array(this.img.data.buffer);
     this.zbuf = new Float32Array(W);
+    this.dirty = true;
   }
 
   /* ---------------- status ---------------- */
@@ -458,6 +514,7 @@ export class WalkMode {
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
     this.keys.add(k);
+    this.dirty = true;
     if (e.repeat) return;
     if (k === 'e') this.interact();
     if (k === 'v') this.setVhs(!this.vhs);
@@ -466,10 +523,12 @@ export class WalkMode {
   private onKeyUp = (e: KeyboardEvent): void => {
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     this.keys.delete(k);
+    this.dirty = true;
   };
 
   private onBlur = (): void => {
     this.keys.clear();
+    this.dirty = true;
   };
 
   private onCanvasClick = (): void => {
@@ -492,6 +551,7 @@ export class WalkMode {
   private onMouseMove = (e: MouseEvent): void => {
     if (!this.locked) return;
     this.angle += e.movementX * 0.0023;
+    this.dirty = true;
   };
 
   /* ---------------- space helpers ---------------- */
@@ -574,114 +634,184 @@ export class WalkMode {
     };
   }
 
+  private scKey(sx: number, sy: number): string {
+    return `${sx},${sy}`;
+  }
+
+  /** A background plan arrived: keep it if it belongs to the walker's 3x3 neighbourhood. */
+  private onScReady(sc: SuperChunk): void {
+    if (this.space.kind !== 'world' || !Number.isFinite(this.gridSx)) return;
+    const dx = sc.sx - this.gridSx;
+    const dy = sc.sy - this.gridSy;
+    // Plans loaded for the map or another view are ignored here; they must not push ours out.
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) return;
+    // Refresh the World's cache order so getChunk never has to rebuild a nearby plan.
+    this.world.adoptSuperChunk(sc);
+    const prep = this.getPrep(sc);
+    const key = this.scKey(sc.sx, sc.sy);
+    this.preps.delete(key);
+    this.preps.set(key, prep);
+    while (this.preps.size > 24) {
+      const first = this.preps.keys().next().value;
+      if (first === undefined) break;
+      this.preps.delete(first);
+    }
+    this.refreshOverrides();
+    this.prepGrid[(dy + 1) * 3 + (dx + 1)] = prep;
+    if (dx === 0 && dy === 0) this.setCurrentSc(sc, prep);
+    this.dirty = true;
+  }
+
+  /** Build one super-chunk on this thread. Used only at spawn, pocket return and explicit jumps. */
+  private loadScNow(sx: number, sy: number): Prepared | null {
+    const key = this.scKey(sx, sy);
+    const hit = this.preps.get(key);
+    if (hit) return hit;
+    let sc: SuperChunk | null = this.loader ? this.loader.peek(sx, sy) : null;
+    if (!sc) {
+      try {
+        sc = this.world.getSuperChunk(sx, sy);
+      } catch (err) {
+        console.warn('walk: super-chunk failed', sx, sy, err);
+        return null;
+      }
+    }
+    const prep = this.getPrep(sc);
+    this.preps.set(key, prep);
+    return prep;
+  }
+
+  /** The 9 super-chunks around the player, with the centre first. */
+  private currentWanted(): Map<string, number> {
+    const wanted = new Map<string, number>();
+    if (this.space.kind !== 'world' || !Number.isFinite(this.gridSx)) return wanted;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        wanted.set(this.scKey(this.gridSx + dx, this.gridSy + dy), Math.abs(dx) + Math.abs(dy));
+      }
+    }
+    return wanted;
+  }
+
+  private issueWanted(): void {
+    if (this.space.kind === 'world') this.loader?.setWanted('walk', this.currentWanted());
+  }
+
+  private setCurrentSc(sc: SuperChunk, prep: Prepared): void {
+    const key = this.scKey(sc.sx, sc.sy);
+    this.currentSC = sc;
+    this.currentPrep = prep;
+    if (this.brightScKey !== key) {
+      this.brightScKey = key;
+      this.computeBrightness(sc.rooms, sc.dressing.fixtures);
+      const cueKey = `sc:${key},${sc.attempt}`;
+      if (sc.dressing.cues.length && !this.announced.has(cueKey)) {
+        this.announced.add(cueKey);
+        this.toast(CUE_TEXT[sc.dressing.cues[0].kind] ?? 'A sound carries through the rooms.');
+      }
+    }
+  }
+
   private ensureGrid(gx: number, gy: number): void {
     if (this.space.kind !== 'world') return;
     const sx = floorDiv(gx, 128);
     const sy = floorDiv(gy, 128);
-    if (sx === this.gridSx && sy === this.gridSy && this.grid.length) return;
+    if (sx === this.gridSx && sy === this.gridSy) return;
     this.gridSx = sx;
     this.gridSy = sy;
-    this.grid = new Array(9).fill(null);
+    // The player's own super-chunk is always available: crossing into it never waits on a worker.
+    this.loadScNow(sx, sy);
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
-        try {
-          const sc = this.world.getSuperChunk(sx + dx, sy + dy);
-          this.grid[(dy + 1) * 3 + (dx + 1)] = sc;
-          this.getPrep(sc);
-        } catch (err) {
-          console.warn('walk: super-chunk failed', sx + dx, sy + dy, err);
-        }
+        this.prepGrid[(dy + 1) * 3 + (dx + 1)] = this.preps.get(this.scKey(sx + dx, sy + dy)) ?? null;
       }
     }
-    this.refreshOverrides();
-    const cur = this.grid[4];
-    this.currentSC = cur;
-    if (cur) {
-      this.currentPrep = this.getPrep(cur);
-      this.computeBrightness(cur.rooms, cur.dressing.fixtures);
-      const cueKey = `sc:${cur.sx},${cur.sy},${cur.attempt}`;
-      if (cur.dressing.cues.length && !this.announced.has(cueKey)) {
-        this.announced.add(cueKey);
-        this.toast(CUE_TEXT[cur.dressing.cues[0].kind] ?? 'A sound carries through the rooms.');
-      }
+    this.issueWanted();
+    const curPrep = this.prepGrid[4];
+    const curSc = this.world.peekSuperChunk(sx, sy) ?? this.loader?.peek(sx, sy) ?? null;
+    if (curPrep && curSc) {
+      this.setCurrentSc(curSc, curPrep);
     } else {
+      this.currentSC = null;
       this.currentPrep = null;
     }
+    this.refreshOverrides();
+    this.dirty = true;
   }
 
   /** Cache the world's delta grid overrides (unstable alcoves) for the nearby super-chunks. */
   private refreshOverrides(): void {
     this.overrides.clear();
-    if (this.space.kind !== 'world') return;
-    for (const sc of this.grid) {
-      if (!sc) continue;
-      for (const o of this.world.overridesInSuperChunk(sc.sx, sc.sy)) {
-        this.overrides.set(ovKey(o.gx, o.gy), { type: o.type, roomId: o.roomId });
+    if (this.space.kind !== 'world' || !Number.isFinite(this.gridSx)) return;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const sc = this.world.peekSuperChunk(this.gridSx + dx, this.gridSy + dy) ?? this.loader?.peek(this.gridSx + dx, this.gridSy + dy) ?? null;
+        if (!sc) continue;
+        for (const o of this.world.overridesInSuperChunk(sc.sx, sc.sy)) {
+          this.overrides.set(ovKey(o.gx, o.gy), { type: o.type, roomId: o.roomId });
+        }
       }
     }
   }
 
   private computeBrightness(rooms: Room[], fixtures: Array<{ roomId: number; state: LightState }>): void {
-    const acc = new Map<number, { sum: number; n: number }>();
+    let maxId = -1;
+    for (const r of rooms) if (r.id > maxId) maxId = r.id;
+    const sum = new Float32Array(maxId + 1);
+    const cnt = new Float32Array(maxId + 1);
     for (const f of fixtures) {
-      const a = acc.get(f.roomId) ?? { sum: 0, n: 0 };
-      a.sum += LIGHT_WEIGHTS[f.state] ?? 0.8;
-      a.n++;
-      acc.set(f.roomId, a);
+      if (f.roomId < 0 || f.roomId > maxId) continue;
+      sum[f.roomId] += LIGHT_WEIGHTS[f.state] ?? 0.85;
+      cnt[f.roomId]++;
     }
-    this.bright = new Map();
-    this.flickerRooms = new Set();
-    for (const r of rooms) {
-      const a = acc.get(r.id);
-      this.bright.set(r.id, a ? a.sum / a.n : 0.82);
-    }
-    for (const f of fixtures) if (f.state === 'flicker') this.flickerRooms.add(f.roomId);
+    const out = new Float32Array(maxId + 1);
+    for (let i = 0; i <= maxId; i++) out[i] = cnt[i] > 0 ? sum[i] / cnt[i] : 0.82;
+    this.bright = out;
   }
 
   /** Prepared context for a world cell; never returns null (void context is solid). */
   private prepForCell(gx: number, gy: number): Prepared {
-    if (this.space.kind === 'pocket') {
-      const p = this.pocketPrep;
-      if (!p) return this.voidPrep;
-      if (gx < 0 || gy < 0 || gx >= p.size || gy >= p.size) return this.voidPrep;
-      return p;
-    }
-    const sx = floorDiv(gx, 128);
-    const sy = floorDiv(gy, 128);
-    const ix = sx - this.gridSx + 1;
-    const iy = sy - this.gridSy + 1;
-    if (ix >= 0 && ix < 3 && iy >= 0 && iy < 3) {
-      const sc = this.grid[iy * 3 + ix];
-      if (!sc) return this.voidPrep;
-      return this.getPrep(sc);
-    }
-    try {
-      return this.getPrep(this.world.getSuperChunk(sx, sy));
-    } catch {
-      return this.voidPrep;
-    }
+    const pk = this.pocketPrep;
+    if (pk) return gx >= 0 && gy >= 0 && gx < pk.size && gy < pk.size ? pk : this.voidPrep;
+    const ix = (gx >> 7) - this.gridSx + 1;
+    const iy = (gy >> 7) - this.gridSy + 1;
+    if (ix < 0 || ix > 2 || iy < 0 || iy > 2) return this.voidPrep;
+    return this.prepGrid[iy * 3 + ix] ?? this.voidPrep;
   }
 
   private cellTypeReal(x: number, y: number): number {
     const gx = Math.floor(x);
     const gy = Math.floor(y);
-    if (this.space.kind === 'pocket') {
-      const p = this.space.pocket;
-      if (!p) return 1;
-      if (gx < 0 || gy < 0 || gx >= p.size || gy >= p.size) return 1;
-      return p.cellType[gy * p.size + gx];
+    const pk = this.pocketPrep;
+    if (pk) {
+      if (gx < 0 || gy < 0 || gx >= pk.size || gy >= pk.size) return 1;
+      return pk.cellType[gy * pk.size + gx];
     }
-    return this.world.cellTypeAt(gx, gy);
+    const ix = (gx >> 7) - this.gridSx + 1;
+    const iy = (gy >> 7) - this.gridSy + 1;
+    if (ix < 0 || ix > 2 || iy < 0 || iy > 2) return 1;
+    const prep = this.prepGrid[iy * 3 + ix];
+    if (!prep) return 1;
+    if (this.overrides.size) {
+      const ov = this.overrides.get(ovKey(gx, gy));
+      if (ov) return ov.type;
+    }
+    return prep.cellType[(gy & 127) * 128 + (gx & 127)];
   }
 
   private roomIdAtReal(gx: number, gy: number): number {
-    if (this.space.kind === 'pocket') {
-      const p = this.space.pocket;
-      if (!p) return -1;
+    const p = this.space.kind === 'pocket' ? this.space.pocket : null;
+    if (p) {
       if (gx < 0 || gy < 0 || gx >= p.size || gy >= p.size) return -1;
       return p.roomId[gy * p.size + gx];
     }
-    return this.world.roomIdAt(gx, gy);
+    const prep = this.prepForCell(gx, gy);
+    if (prep === this.voidPrep) return -1;
+    if (this.overrides.size) {
+      const ov = this.overrides.get(ovKey(gx, gy));
+      if (ov) return ov.roomId;
+    }
+    return prep.roomId[(gy & 127) * 128 + (gx & 127)];
   }
 
   private collides(x: number, y: number): boolean {
@@ -701,6 +831,7 @@ export class WalkMode {
   private enterPocket(p: Pocket, linkId: string, kind: string): void {
     this.space = { kind: 'pocket', pocket: p };
     this.overrides.clear();
+    this.loader?.clearWanted('walk');
     this.pocketPrep = this.buildPocketPrep(p);
     this.currentPrep = this.pocketPrep;
     this.computeBrightness(p.rooms, p.fixtures);
@@ -712,6 +843,7 @@ export class WalkMode {
     this.triggerLabel = null;
     this.pocketReturn = false;
     this.lastCellKey = '';
+    this.dirty = true;
     const cueKey = `pk:${p.id}`;
     if (p.cues && p.cues.length && !this.announced.has(cueKey)) {
       this.announced.add(cueKey);
@@ -724,15 +856,18 @@ export class WalkMode {
     this.space = { kind: 'world' };
     this.pocketPrep = null;
     this.currentPrep = null;
+    this.currentSC = null;
     const [wx, wy] = this.cellCenterWorld(sx, sy, localCell);
     this.px = wx;
     this.py = wy;
     this.gridSx = NaN;
     this.gridSy = NaN;
+    this.prepGrid.fill(null);
     this.trigger = null;
     this.triggerLabel = null;
     this.pocketReturn = false;
     this.lastCellKey = '';
+    this.dirty = true;
     this.ensureGrid(Math.floor(wx), Math.floor(wy));
   }
 
@@ -765,12 +900,16 @@ export class WalkMode {
     }
   }
 
+  /** Trigger lookup runs only when the player's cell (or space) changes. */
   private updateTrigger(): void {
     const gx = Math.floor(this.px);
     const gy = Math.floor(this.py);
+    let key: string;
     if (this.space.kind === 'world') {
       const info = this.world.getChunkAtCell(gx, gy);
-      const key = `w:${info.sx},${info.sy}:${info.cell}`;
+      key = `w:${info.sx},${info.sy}:${info.cell}`;
+      if (key === this.lastCellKey) return;
+      this.lastCellKey = key;
       const tr = this.world.findTriggerWorld(info.sx, info.sy, info.cell);
       this.trigger = tr;
       if (tr) {
@@ -781,17 +920,27 @@ export class WalkMode {
       } else {
         this.triggerLabel = null;
       }
-      this.lastCellKey = key;
-    } else if (this.space.kind === 'pocket' && this.space.pocket) {
+    } else {
       const p = this.space.pocket;
       const cell = gy * p.size + gx;
+      key = `p:${p.id}:${cell}`;
+      if (key === this.lastCellKey) return;
+      this.lastCellKey = key;
       const back = p.returnCells.includes(cell);
       this.pocketReturn = back;
       this.trigger = null;
       this.triggerLabel = back ? 'E · return to the world' : null;
     }
-    if (this.triggerLabel) {
-      this.hintEl.textContent = this.triggerLabel;
+    this.syncHint();
+  }
+
+  /** Touch the hint element only when its text changes. */
+  private syncHint(): void {
+    const label = this.triggerLabel ?? '';
+    if (label === this.lastHintShown) return;
+    this.lastHintShown = label;
+    if (label) {
+      this.hintEl.textContent = label;
       this.hintEl.hidden = false;
     } else {
       this.hintEl.hidden = true;
@@ -806,14 +955,22 @@ export class WalkMode {
     this.lastT = t;
     this.time += dt;
     this.update(dt);
-    this.render();
+    // Full frame rate while something moves; an idle view ticks slowly for flicker and audio.
+    if (this.dirty || this.lastRenderT < 0 || this.time - this.lastRenderT >= 0.12) {
+      this.dirty = false;
+      this.lastRenderT = this.time;
+      this.render();
+    }
     this.raf = requestAnimationFrame(this.loop);
   };
 
   private update(dt: number): void {
     const k = this.keys;
     const turn = (k.has('ArrowLeft') ? -1 : 0) + (k.has('ArrowRight') ? 1 : 0);
-    if (turn) this.angle += turn * 2.15 * dt;
+    if (turn) {
+      this.angle += turn * 2.15 * dt;
+      this.dirty = true;
+    }
 
     let fwd = 0;
     let strafe = 0;
@@ -837,10 +994,20 @@ export class WalkMode {
       my *= scale;
       const nx = this.px + mx;
       const ny = this.py + my;
-      if (!this.collides(nx, this.py)) this.px = nx;
-      if (!this.collides(this.px, ny)) this.py = ny;
-      this.bobPhase += mag * 6.4;
-      this.bob = Math.sin(this.bobPhase) * 1.25;
+      let moved = false;
+      if (!this.collides(nx, this.py)) {
+        this.px = nx;
+        moved = true;
+      }
+      if (!this.collides(this.px, ny)) {
+        this.py = ny;
+        moved = true;
+      }
+      if (moved) {
+        this.bobPhase += mag * 6.4;
+        this.bob = Math.sin(this.bobPhase) * 1.25;
+        this.dirty = true;
+      }
     } else {
       this.bob *= Math.max(0, 0.9 - dt * 8);
     }
@@ -862,9 +1029,11 @@ export class WalkMode {
       if (this.stepTimer >= 2.4) {
         this.stepTimer = 0;
         try {
-          const res = this.world.stepUnstable();
+          // At most two changes per step: a far map view can leave many chunks due at once.
+          const res = this.world.stepUnstable(2);
           if (res.length) {
             this.refreshOverrides();
+            this.dirty = true;
             this.toast(res.length === 1 ? 'Something small changed out of sight.' : `${res.length} small things changed out of sight.`);
           }
         } catch (err) {
@@ -881,23 +1050,33 @@ export class WalkMode {
     }
   }
 
-  /* ---------------- sprite gathering ---------------- */
+  /* ---------------- sprite gathering & lighting ---------------- */
 
   private lightForRoom(roomId: number, prep: Prepared): number {
     if (prep !== this.currentPrep) return 0.95;
-    const br = this.bright.get(roomId) ?? 0.82;
-    return br * (this.flickerRooms.has(roomId) ? this.flickerMul : 1);
+    const b = this.bright;
+    return roomId >= 0 && roomId < b.length ? b[roomId] : 0.82;
+  }
+
+  /** Deterministic per-fixture flicker: mostly on, with short independent dropouts. */
+  private flickerLit(f: { x: number; y: number; phase: number }, prep: Prepared): boolean {
+    const step = Math.floor(this.time * FLICKER_RATE + f.phase * 17.3);
+    return ihash((prep.ox + f.x) * 7 + ((prep.oy + f.y) & 1023), step) > FLICKER_OFF;
   }
 
   private collectSprites(): { sprites: Sprite[]; voices: AudioVoice[] } {
     const sprites: Sprite[] = [];
     const voices: AudioVoice[] = [];
+    const audioOn = this.audio.enabled;
+    const pools = this.pools;
+    pools.length = 0;
     const px = this.px;
     const py = this.py;
+    const maxD2 = MAX_DIST * MAX_DIST;
     const near = (x: number, y: number): boolean => {
       const dx = x - px;
       const dy = y - py;
-      return dx * dx + dy * dy < MAX_DIST * MAX_DIST;
+      return dx * dx + dy * dy < maxD2;
     };
 
     let scErrorsNear = 0;
@@ -909,7 +1088,7 @@ export class WalkMode {
       const x = ox + f.x + 0.5;
       const y = oy + f.y + 1.0;
       if (!near(x, y)) return;
-      voices.push({ x, y, state: f.state, phase: f.phase });
+      if (audioOn) voices.push({ x, y, state: f.state, phase: f.phase });
       const ceil = prep.ceil[f.roomId] || NOMINAL_CEIL;
       const light = this.lightForRoom(f.roomId, prep);
       if (f.state === 'dead') {
@@ -917,9 +1096,22 @@ export class WalkMode {
         sprites.push({ x, y, zBase: ceil - 0.13, zTop: ceil - 0.01, halfW: 0.58, color: [52, 50, 46], glow: false, light: Math.max(0.5, light * 1.6) });
       } else {
         live++;
-        const flickOff = f.state === 'flicker' && !this.flickerOn;
-        const color: RGB = flickOff ? [96, 92, 82] : f.state === 'buzz' ? [255, 230, 168] : f.state === 'flicker' ? [255, 242, 205] : [255, 246, 220];
-        sprites.push({ x, y, zBase: ceil - 0.14, zTop: ceil - 0.01, halfW: 0.58, color, glow: !flickOff, light: flickOff ? 0.75 : 1 });
+        let lit = true;
+        if (f.state === 'flicker') {
+          lit = this.flickerLit(f, prep);
+          if (!lit) {
+            // The lamp is dark: dim only its own small pool of floor, ceiling and wall.
+            const dxp = x - px;
+            const dyp = y - py;
+            if (dxp * dxp + dyp * dyp < 32 * 32) pools.push({ x, y, r2: FLICKER_R2, strength: FLICKER_STRENGTH });
+          }
+        }
+        if (!lit) {
+          sprites.push({ x, y, zBase: ceil - 0.14, zTop: ceil - 0.01, halfW: 0.58, color: [92, 88, 78], glow: false, light: 0.72 });
+        } else {
+          const color: RGB = f.state === 'buzz' ? [255, 230, 168] : f.state === 'flicker' ? [255, 242, 205] : [255, 246, 220];
+          sprites.push({ x, y, zBase: ceil - 0.14, zTop: ceil - 0.01, halfW: 0.58, color, glow: true, light: 1 });
+        }
       }
     };
 
@@ -970,16 +1162,22 @@ export class WalkMode {
       const pcy = floorDiv(Math.floor(py), 32);
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
+          const cx = pcx + dx;
+          const cy = pcy + dy;
+          // The 3x3 prepared grid is authoritative: it holds the plans this frame renders.
+          const ix = (cx >> 2) - this.gridSx + 1;
+          const iy = (cy >> 2) - this.gridSy + 1;
+          if (ix < 0 || ix > 2 || iy < 0 || iy > 2) continue;
+          const prep = this.prepGrid[iy * 3 + ix];
+          if (!prep) continue;
           let view;
           try {
-            view = this.world.getChunk(pcx + dx, pcy + dy);
+            view = this.world.getChunk(cx, cy);
           } catch {
             continue;
           }
           const ox = view.sx * 128;
           const oy = view.sy * 128;
-          const prep = this.prepForCell(ox, oy);
-          if (prep.empty) continue;
           for (const f of view.fixtures) addFixture(prep, ox, oy, f);
           for (const p of view.props) addProp(prep, ox, oy, p);
           linksNear += view.links.length;
@@ -1036,11 +1234,6 @@ export class WalkMode {
     const H = this.H;
     const buf = this.buf;
     const zbuf = this.zbuf;
-    buf.fill(0xff000000);
-
-    // Flicker state for this frame.
-    this.flickerOn = hashNum(Math.floor(this.time * 11.3)) > 0.2;
-    this.flickerMul = this.flickerOn ? 0.96 : 0.52;
 
     const px = this.px;
     const py = this.py;
@@ -1052,6 +1245,16 @@ export class WalkMode {
     const f = W / 2 / tanHalf;
     const horizon = H / 2 + this.bob;
     const fog = (d: number): number => 1 / (1 + d * d * 0.0045);
+    const pools = this.pools;
+
+    // Sprite gathering comes first: it also finds the flickering fixtures that are dark this frame
+    // and builds their local light pools for the wall, floor and ceiling passes.
+    const { sprites, voices } = this.collectSprites();
+    const poolCount = pools.length;
+
+    // Clear first: pixels no pass writes to (open sky above low ceilings, out-of-world columns)
+    // stay dark instead of holding the previous frame.
+    buf.fill(0xff000000);
 
     /* ----- pass 1: wall columns (DDA) ----- */
 
@@ -1108,15 +1311,14 @@ export class WalkMode {
         zbuf[x] = 1e9;
         continue;
       }
-      let perp: number;
       if (side === -1) {
         // Out of the generated world: treat as a far dark wall.
-        perp = MAX_DIST + 4;
-        zbuf[x] = perp;
+        const perpV = MAX_DIST + 4;
+        zbuf[x] = perpV;
         for (let y = 0; y < H; y++) buf[y * W + x] = 0xff08090b;
         continue;
       }
-      perp = side === 0 ? sideDistX - deltaX : sideDistY - deltaY;
+      let perp = side === 0 ? sideDistX - deltaX : sideDistY - deltaY;
       if (perp < 0.03) perp = 0.03;
       zbuf[x] = perp;
       if (perp > MAX_DIST) continue;
@@ -1137,52 +1339,89 @@ export class WalkMode {
       const fc = hostPrep.colors[famIdx] ?? hostPrep.colors[0];
       const ceilH = rid >= 0 ? hostPrep.ceil[rid] || NOMINAL_CEIL : NOMINAL_CEIL;
       const br = this.lightForRoom(rid, hostPrep);
-      let wallX = side === 0 ? py + perp * rayY : px + perp * rayX;
+      const hitX = px + perp * rayX;
+      const hitY = py + perp * rayY;
+      let poolMul = 1;
+      if (poolCount) {
+        for (let pi = 0; pi < poolCount; pi++) {
+          const pl = pools[pi];
+          const ddx = hitX - pl.x;
+          const ddy = hitY - pl.y;
+          const d2 = ddx * ddx + ddy * ddy;
+          if (d2 < pl.r2) {
+            const tt = 1 - d2 / pl.r2;
+            poolMul -= pl.strength * tt * tt;
+          }
+        }
+        if (poolMul < 0.3) poolMul = 0.3;
+      }
+      let wallX = side === 0 ? hitY : hitX;
       wallX -= Math.floor(wallX);
       const sideShade = side === 1 ? 0.8 : 1;
-      const baseLight = (0.06 + 0.94 * fog(perp)) * br * sideShade;
+      const baseLight = (0.06 + 0.94 * fog(perp)) * br * sideShade * poolMul;
       const top = horizon - (f * (ceilH - EYE)) / perp;
       const bottom = horizon + (f * EYE) / perp;
-      const y0 = Math.max(0, Math.ceil(top));
-      const y1 = Math.min(H - 1, Math.floor(bottom));
+      let y0 = Math.ceil(top);
+      if (y0 < 0) y0 = 0;
+      let y1 = Math.floor(bottom);
+      if (y1 > H - 1) y1 = H - 1;
+      if (y0 > y1) continue;
       const pat = fc.wallPat;
-      const seed = mapX * 31 + mapY * 17;
-      for (let y = y0; y <= y1; y++) {
-        const z = EYE + ((horizon - y) * perp) / f;
-        let factor = 1;
+      const seed = (mapX * 31 + mapY * 17) | 0;
+      const zStep = perp / f;
+      let z = EYE + ((horizon - y0) * perp) / f;
+      const wr = fc.wall[0];
+      const wg = fc.wall[1];
+      const wb = fc.wall[2];
+      let idx = y0 * W + x;
+      for (let y = y0; y <= y1; y++, idx += W, z -= zStep) {
+        let factor: number;
         if (pat === 'stripe' || pat === 'floral') {
           const band = Math.floor(wallX / 0.42);
           factor = band & 1 ? 0.87 : 1;
-          if (pat === 'floral' && hashNum(band * 7.7 + Math.floor(z / 0.55) * 3.1 + 0.5) < 0.16) factor *= 0.84;
+          if (pat === 'floral' && ihash(band * 8 + 3, Math.floor(z / 0.55) * 3 + 5) < 0.16) factor *= 0.84;
         } else if (pat === 'tile') {
-          const gx2 = Math.abs(wallX - Math.round(wallX * 2) / 2);
-          const gz2 = Math.abs(z - Math.round(z * 2) / 2);
-          if (gx2 < 0.034 || gz2 < 0.04) factor = 0.72;
-          else factor = 0.97 + 0.05 * hashNum(Math.floor(wallX * 2) * 3.3 + Math.floor(z * 2) * 5.1 + seed);
+          const fx = wallX * 2;
+          const fz = z * 2;
+          if (Math.abs(fx - Math.round(fx)) / 2 < 0.034 || Math.abs(fz - Math.round(fz)) / 2 < 0.04) factor = 0.72;
+          else factor = 0.97 + 0.05 * ihash(Math.floor(fx) * 3 + seed, Math.floor(fz) * 5 + 1);
         } else if (pat === 'block') {
           const row = Math.floor(z / 0.42);
           const gz = Math.abs(z - row * 0.42 - 0.21);
           const off = row & 1 ? 0.5 : 0;
-          const gx3 = Math.abs(wallX * 1 - Math.round(wallX - off) - off);
+          const gx3 = Math.abs(wallX - Math.round(wallX - off) - off);
           if (gz > 0.185 || gx3 < 0.03) factor = 0.68;
-          else factor = 0.94 + 0.08 * hashNum(Math.floor(wallX * 2.2) + row * 3.7 + seed);
+          else factor = 0.94 + 0.08 * ihash(Math.floor(wallX * 2.2) + seed, row * 4 + 7);
         } else if (pat === 'pooltile') {
-          const gx4 = Math.abs(wallX - Math.round(wallX * 4) / 4);
-          const gz4 = Math.abs(z - Math.round(z * 4) / 4);
-          factor = gx4 < 0.03 || gz4 < 0.03 ? 0.76 : 0.95 + 0.08 * hashNum(Math.floor(wallX * 4) * 1.7 + Math.floor(z * 4) * 2.3);
+          const fx = wallX * 4;
+          const fz = z * 4;
+          if (Math.abs(fx - Math.round(fx)) / 4 < 0.03 || Math.abs(fz - Math.round(fz)) / 4 < 0.03) factor = 0.76;
+          else factor = 0.95 + 0.08 * ihash(Math.floor(fx) * 2 + 1, Math.floor(fz) * 2 + 3);
         } else {
-          factor = 0.92 + 0.12 * hashNum(Math.floor(wallX * 5) * 2.1 + Math.floor(z * 5) * 3.7 + seed);
+          factor = 0.92 + 0.12 * ihash(Math.floor(wallX * 5) * 2 + seed, Math.floor(z * 5) * 4 + 1);
         }
         const mult = baseLight * factor;
-        const r = Math.min(255, fc.wall[0] * mult);
-        const g = Math.min(255, fc.wall[1] * mult);
-        const b = Math.min(255, fc.wall[2] * mult);
-        buf[y * W + x] = 0xff000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+        let r = (wr * mult) | 0;
+        if (r > 255) r = 255;
+        let g = (wg * mult) | 0;
+        if (g > 255) g = 255;
+        let b = (wb * mult) | 0;
+        if (b > 255) b = 255;
+        buf[idx] = 0xff000000 | (b << 16) | (g << 8) | r;
       }
     }
 
     /* ----- pass 2: floor and ceiling casting (respects the wall zbuffer) ----- */
 
+    const overrides = this.overrides;
+    const hasOv = overrides.size > 0;
+    const curPrep = this.currentPrep;
+    const bright = this.bright;
+    const brightLen = bright.length;
+    const pocketPrep = this.pocketPrep;
+    const gridSx = this.gridSx;
+    const gridSy = this.gridSy;
+    const prepGrid = this.prepGrid;
     for (let y = 0; y < H; y++) {
       const dyRow = Math.abs(y + 0.5 - horizon);
       if (dyRow < 0.6) continue;
@@ -1197,67 +1436,97 @@ export class WalkMode {
       let wx = px + rowDist * ray0X;
       let wy = py + rowDist * ray0Y;
       const fogRow = 0.06 + 0.94 * fog(rowDist);
+      const ceilMul = isCeil ? 1.07 : 1;
       const rowBase = y * W;
       for (let x = 0; x < W; x++, wx += stepWx, wy += stepWy) {
         if (rowDist >= zbuf[x]) continue;
         const gx = Math.floor(wx);
         const gy = Math.floor(wy);
-        const prep = this.prepForCell(gx, gy);
-        if (prep === this.voidPrep) continue;
+        let prep: Prepared;
+        if (pocketPrep) {
+          if (gx < 0 || gy < 0 || gx >= pocketPrep.size || gy >= pocketPrep.size) continue;
+          prep = pocketPrep;
+        } else {
+          const ix = (gx >> 7) - gridSx + 1;
+          const iy = (gy >> 7) - gridSy + 1;
+          if (ix < 0 || ix > 2 || iy < 0 || iy > 2) continue;
+          const pp = prepGrid[iy * 3 + ix];
+          if (!pp) continue;
+          prep = pp;
+        }
         const li = (gy - prep.oy) * prep.size + (gx - prep.ox);
-        const ov = this.overrides.size ? this.overrides.get(ovKey(gx, gy)) : undefined;
-        if (ov) {
-          if (ov.type !== 0) continue;
-        } else if (prep.cellType[li] !== 0) continue;
+        let ov: { type: number; roomId: number } | undefined;
+        if (hasOv) {
+          ov = overrides.get(ovKey(gx, gy));
+          if (ov && ov.type !== 0) continue;
+        }
+        if (!ov && prep.cellType[li] !== 0) continue;
         const rid = ov ? ov.roomId : prep.roomId[li];
-        const famIdx = rid >= 0 ? Math.max(0, Math.min(4, prep.fam[rid] ?? 0)) : 0;
+        const famIdx = rid >= 0 && rid < prep.fam.length ? prep.fam[rid] : 0;
         const fc = prep.colors[famIdx] ?? prep.colors[0];
         const col = isCeil ? fc.ceil : fc.floor;
         const pat = isCeil ? fc.ceilPat : fc.floorPat;
         let br: number;
-        if (prep === this.currentPrep) {
-          br = (rid >= 0 ? this.bright.get(rid) ?? 0.82 : 0.82) * (rid >= 0 && this.flickerRooms.has(rid) ? this.flickerMul : 1);
+        if (prep === curPrep) {
+          br = rid >= 0 && rid < brightLen ? bright[rid] : 0.82;
         } else {
           br = 0.95;
         }
-        let factor = 1;
+        let factor: number;
         if (isCeil) {
           const gxm = Math.abs(wx - Math.round(wx));
           const gym = Math.abs(wy - Math.round(wy));
           if (gxm < 0.03 || gym < 0.03) factor = 0.8;
-          else factor = 0.93 + 0.07 * hashNum(Math.floor(wx * 2) * 1.9 + Math.floor(wy * 2) * 2.7);
+          else factor = 0.93 + 0.07 * ihash(Math.floor(wx * 2) * 2 + 1, Math.floor(wy * 2) * 3 + 1);
         } else if (pat === 'carpet') {
-          factor = 0.93 + 0.1 * hashNum(Math.floor(wx * 3.1) * 1.3 + Math.floor(wy * 2.7) * 2.3);
-          if ((Math.floor(wx) + Math.floor(wy)) & 1) factor *= 0.96;
+          factor = 0.93 + 0.1 * ihash(Math.floor(wx * 3.1) * 3 + 1, Math.floor(wy * 2.7) * 5 + 1);
+          if ((gx + gy) & 1) factor *= 0.96;
         } else if (pat === 'vinyl') {
-          factor = (Math.floor(wx) + Math.floor(wy)) & 1 ? 0.93 : 1;
-          const fx = wx - Math.floor(wx);
-          const fy = wy - Math.floor(wy);
+          const fx = wx - gx;
+          const fy = wy - gy;
+          factor = (gx + gy) & 1 ? 0.93 : 1;
           if (fx < 0.04 || fy < 0.04) factor *= 0.85;
         } else if (pat === 'tile') {
-          factor = (Math.floor(wx) + Math.floor(wy)) & 1 ? 0.9 : 1;
-          const fx = wx - Math.floor(wx);
-          const fy = wy - Math.floor(wy);
+          const fx = wx - gx;
+          const fy = wy - gy;
           if (fx < 0.045 || fy < 0.045) factor = 0.76;
+          else factor = (gx + gy) & 1 ? 0.9 : 1;
         } else if (pat === 'grass') {
-          factor = 0.85 + 0.24 * hashNum(Math.floor(wx * 4.3) * 1.7 + Math.floor(wy * 4.1) * 2.9);
+          factor = 0.85 + 0.24 * ihash(Math.floor(wx * 4.3) * 3 + 1, Math.floor(wy * 4.1) * 7 + 1);
         } else {
-          factor = 0.92 + 0.1 * hashNum(Math.floor(wx * 3.7) * 1.1 + Math.floor(wy * 3.3) * 2.1);
-          const fx = wx - Math.floor(wx);
-          const fy = wy - Math.floor(wy);
+          const fx = wx - gx;
+          const fy = wy - gy;
+          factor = 0.92 + 0.1 * ihash(Math.floor(wx * 3.7) * 2 + 3, Math.floor(wy * 3.3) * 2 + 1);
           if (fx < 0.035 || fy < 0.035) factor *= 0.87;
         }
-        const mult = fogRow * br * factor * (isCeil ? 1.07 : 1);
-        const r = Math.min(255, col[0] * mult);
-        const g = Math.min(255, col[1] * mult);
-        const b = Math.min(255, col[2] * mult);
-        buf[rowBase + x] = 0xff000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+        let mult = fogRow * br * factor * ceilMul;
+        if (poolCount) {
+          let pm = 1;
+          for (let pi = 0; pi < poolCount; pi++) {
+            const pl = pools[pi];
+            const ddx = wx - pl.x;
+            const ddy = wy - pl.y;
+            const d2 = ddx * ddx + ddy * ddy;
+            if (d2 < pl.r2) {
+              const tt = 1 - d2 / pl.r2;
+              pm -= pl.strength * tt * tt;
+            }
+          }
+          if (pm < 0.3) pm = 0.3;
+          mult *= pm;
+        }
+        let r = (col[0] * mult) | 0;
+        if (r > 255) r = 255;
+        let g = (col[1] * mult) | 0;
+        if (g > 255) g = 255;
+        let b = (col[2] * mult) | 0;
+        if (b > 255) b = 255;
+        buf[rowBase + x] = 0xff000000 | (b << 16) | (g << 8) | r;
       }
     }
 
     /* ----- pass 3: sprites (fixtures, props, signs, actors) ----- */
 
-    const { sprites, voices } = this.collectSprites();
     const invDet = 1 / (planeX * dirY - dirX * planeY);
     const drawList: Array<{ s: Sprite; tx: number; ty: number }> = [];
     for (const s of sprites) {
@@ -1305,8 +1574,8 @@ export class WalkMode {
       const ppm = f / ty;
       const cx = Math.round(screenX);
       const halfPx = Math.max(1, Math.round(s.halfW * ppm));
-      const yTop = horizon - f * (s.zTop - EYE) / ty;
-      const yBot = horizon - f * (s.zBase - EYE) / ty;
+      const yTop = horizon - (f * (s.zTop - EYE)) / ty;
+      const yBot = horizon - (f * (s.zBase - EYE)) / ty;
       const fogV = 0.06 + 0.94 * fog(ty);
       const left = cx - halfPx;
       const right = cx + halfPx;

@@ -482,9 +482,8 @@ main {
 }
 
 .walk-buttons .btn {
-  background: rgba(16, 18, 22, 0.82);
+  background: rgba(16, 18, 22, 0.9);
   border-color: rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(4px);
 }
 
 .walk-buttons .btn.on {

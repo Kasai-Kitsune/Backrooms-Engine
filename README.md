@@ -15,7 +15,7 @@ Needs Node.js 20.19 or newer (required by Vite 7).
 ```bash
 npm install
 npm run dev        # http://localhost:3000  (Inspector + Walk prototype)
-npm test           # 66 engine tests (Vitest)
+npm test           # 68 engine tests (Vitest)
 npm run typecheck  # tsc --noEmit
 npm run build      # typecheck + production bundle in dist/
 ```
@@ -48,6 +48,7 @@ const hum = world.getSoundSources(0, 0);  // positioned 120 Hz hum per live fixt
 
 world.updateObservation({ x: 64.5, y: 64.5, angle: 0 }); // camera: frustum + open sightlines
 world.stepUnstable();                     // one small change per unstable chunk out of sight
+world.stepUnstable(2);                    // optional cap: at most 2 changes in this call
 
 const info = world.cellAt(300, -40);      // type, room, super-chunk coordinates
 const hit = world.findTriggerWorld(info.sx, info.sy, info.ly * 128 + info.lx);
@@ -92,6 +93,8 @@ Both views read delta grid overrides (`World.overridesInSuperChunk`), so an unst
 
 **Walk**: first-person software raycaster built only on the public engine API. WASD / arrows move, mouse (click the view) or arrows turn, Shift runs, `E` uses a link socket or pocket return, `V` toggles the VHS filter. The walker feeds observation memory every frame and steps the unstable zone every 2.4 s. Sound (button) plays 120 Hz hum voices for the nearest live fixtures, with buzz and flicker behaviour. HUD and panel show live engine readouts.
 
+**Performance**: both views take super-chunk plans from background workers (`ScLoader`, `src/app/sc.worker.ts`); `World.adoptSuperChunk` puts each finished plan into the world cache. A frame never waits for a 128 m plan to be built. Missing plans draw as dark placeholders on the map and as solid dark in the walk view until they arrive. The map draws cached Uint32 tiles with integer hashes and updates observation memory only after the view settles. The walk view redraws only while something moves (a slow idle tick keeps flicker and audio alive) and uses integer hashes instead of sine hashes. Flicker is per fixture: one lamp drops out and dims only a small pool about its own footprint, so the room keeps its light and the screen never flashes as a whole. The walker caps `stepUnstable(2)` per 2.4 s step because a far map view can leave hundreds of chunks due at once.
+
 ## Layout
 
 ```
@@ -99,7 +102,7 @@ data/                 config, props, errors, sites, kits/*
 src/core/             engine (no DOM dependencies)
   plan/               template, grid, seams, mutations, super-chunk plan
   world.ts            streaming, chunks, deltas, observation, links, graph
-src/app/              browser prototype (inspector, walk, audio, styles)
+src/app/              browser prototype (inspector, walk, audio, scLoader + sc.worker, styles)
 tests/                core.test.ts, errors.test.ts, world.test.ts
 docs/ARCHITECTURE.md  module map, pipeline, seeds, extension guide
 docs/backrooms-engine-plan.md  the v0.3 design plan

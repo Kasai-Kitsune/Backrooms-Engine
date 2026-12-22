@@ -20,6 +20,7 @@ import {
   type InspectorSelection,
   type OverlayId,
 } from './inspector';
+import { ScLoader } from './scLoader';
 import { WalkMode, type WalkStatus } from './walk';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
@@ -74,7 +75,9 @@ const walkResetBtn = $<HTMLButtonElement>('walkResetBtn');
 type Mode = 'map' | 'walk';
 type PanelTab = 'sc' | 'errors' | 'links' | 'chunk' | 'graph';
 
-let world = new World({ seed: 'prototype-1', entryMode: 'per-run', applyErrors: true });
+// A larger cache keeps nearby super-chunks resident while the inspector and the walk view share them.
+let world = new World({ seed: 'prototype-1', entryMode: 'per-run', applyErrors: true, cacheSize: 512 });
+let scLoader: ScLoader | null = null;
 let mode: Mode = 'map';
 let panelTab: PanelTab = 'sc';
 let selected: InspectorSelection | null = null;
@@ -113,6 +116,23 @@ const walk = new WalkMode(walkCanvas, walkWrap, walkHudMain, walkHint, toastEl, 
     }
   },
 });
+
+/* ------------------------------------------------------------------ */
+/* Background super-chunk generation                                   */
+/* ------------------------------------------------------------------ */
+
+/** Give a world its worker pool and attach both views. Plans are identical to main-thread ones. */
+function attachLoader(w: World): ScLoader {
+  const loader = new ScLoader(w, {
+    seed: w.seedLabel,
+    entryMode: w.entryMode,
+    applyErrors: w.applyErrors,
+    errorRateScale: w.errorRateScale,
+  });
+  inspector.setLoader(loader);
+  walk.setLoader(loader);
+  return loader;
+}
 
 /* ------------------------------------------------------------------ */
 /* Legend                                                              */
@@ -651,10 +671,12 @@ function setMode(next: Mode): void {
   mapPane.hidden = mode !== 'map';
   walkPane.hidden = mode !== 'walk';
   if (mode === 'walk') {
+    inspector.setActive(false);
     renderPanel();
     walk.start();
   } else {
     walk.stop();
+    inspector.setActive(true);
     inspector.setPlayer(lastStatus && lastStatus.space === 'world' ? { x: lastStatus.x, y: lastStatus.y, angle: lastStatus.angle } : null);
     renderPanel();
   }
@@ -668,7 +690,7 @@ function loadWorld(): void {
   lastStepNote = '';
   lastStatus = null;
   try {
-    world = new World({ seed, entryMode, applyErrors });
+    world = new World({ seed, entryMode, applyErrors, cacheSize: 512 });
   } catch (err) {
     hoverInfo.textContent = `World creation failed: ${String(err)}`;
     console.error(err);
@@ -679,6 +701,8 @@ function loadWorld(): void {
   selectedChunk = null;
   panelTab = 'sc';
   inspector.setPlayer(null);
+  scLoader?.dispose();
+  scLoader = attachLoader(world);
   inspector.setWorld(world);
   walk.setWorld(world);
   // Select the entry super-chunk (or the super-chunk that holds the first entry).
@@ -744,7 +768,14 @@ walkResetBtn.addEventListener('click', () => {
 /* ------------------------------------------------------------------ */
 
 renderLegend();
+scLoader = attachLoader(world);
 inspector.setWorld(world);
+walk.setWorld(world);
 const bootSpawn = world.getSpawn();
 const bootSc = world.getSuperChunk(0, 0);
 selectCell(bootSc, Math.floor(bootSpawn.x), Math.floor(bootSpawn.y));
+
+// Development-only handles for profiling in the browser console.
+if ((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV) {
+  (window as unknown as { __br?: unknown }).__br = { get world() { return world; }, inspector, walk, loader: () => scLoader };
+}

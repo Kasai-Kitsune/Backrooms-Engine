@@ -149,6 +149,35 @@ export class World {
     return sc;
   }
 
+  /** Return a cached super-chunk without generating one (null when it is not loaded). */
+  peekSuperChunk(sx: number, sy: number): SuperChunk | null {
+    return this.scCache.get(`${sx},${sy}`) ?? null;
+  }
+
+  /**
+   * Take in a super-chunk generated elsewhere (for example by a worker) and make it the cached
+   * plan for its coordinates: its trigger, link and error indexes replace any older record.
+   * Plans are pure functions of the world options, so a worker result equals a local result.
+   */
+  adoptSuperChunk(sc: SuperChunk): SuperChunk {
+    const key = `${sc.sx},${sc.sy}`;
+    const existing = this.scCache.get(key);
+    if (existing && existing.seed === sc.seed && existing.attempt === sc.attempt) {
+      // Same plan: keep the instance already known to callers and refresh its cache order.
+      this.scCache.delete(key);
+      this.scCache.set(key, existing);
+      return existing;
+    }
+    this.scCache.set(key, sc);
+    while (this.scCache.size > this.cacheSize) {
+      const first = this.scCache.keys().next().value;
+      if (first === undefined) break;
+      this.scCache.delete(first);
+    }
+    this.registerSuperChunk(sc);
+    return sc;
+  }
+
   private registerSuperChunk(sc: SuperChunk): void {
     const sk = `${sc.sx},${sc.sy}`;
     // Drop link indexes of an older attempt of this super-chunk.
@@ -493,11 +522,15 @@ export class World {
     return this.observation.get(cx, cy);
   }
 
-  /** Apply one small change to every unstable chunk that is currently fully out of sight. */
-  stepUnstable(): UnstableStepResult[] {
+  /**
+   * Apply one small change to each unstable chunk that is currently fully out of sight.
+   * maxChanges caps the work per call (the rest stay due for the next call).
+   */
+  stepUnstable(maxChanges = Infinity): UnstableStepResult[] {
     const due = this.observation.due(this.obsWorld);
     const out: UnstableStepResult[] = [];
     for (const st of due) {
+      if (out.length >= maxChanges) break;
       const sx = floorDiv(st.cx, 4);
       const sy = floorDiv(st.cy, 4);
       const sc = this.getSuperChunk(sx, sy);

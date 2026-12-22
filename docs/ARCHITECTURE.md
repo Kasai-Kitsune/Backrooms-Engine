@@ -70,6 +70,8 @@ Variants either change the plan grid (rescale ceilings, bad-copy material/door/m
 - `ObservationTracker.update(camera, world)` marks chunks in the 70° frustum or reached by 31 open sightline rays as visible and seen; other tracked chunks become hidden and count `hiddenTicks`. Chunks outside the camera range lose their flags and count a hidden tick.
 - `due()` returns seen, non-visible, unstable chunks with `hiddenTicks >= 2`.
 - `World.stepUnstable()` applies one change per due chunk: `bulb_swap` (0.34), `alcove` (0.24), `prop_shift` (0.18), `exit_shift` (0.14), chosen deterministically from a per-chunk mutation counter. Alcoves open two wall cells between two rooms and are recorded as grid overrides, exposed by `World.overridesInSuperChunk(sx, sy)` with an `overrideVersion` counter.
+- `World.stepUnstable(maxChanges)` takes an optional cap (default: all due chunks). The walk view passes 2, because a far map view can mark hundreds of chunks seen and leave many due at once.
+- `World.adoptSuperChunk(sc)` takes in a plan built elsewhere (for example a worker) and makes it the cached plan for its coordinates, keeping the known instance when an identical plan is already cached. `World.peekSuperChunk(sx, sy)` reads the cache without generating anything.
 - `DeltaStore` keeps per-chunk `ChunkDelta` records: opened doors, taken items, moved props, used links, unstable changes. `World.getChunk` materializes the 16k-cell view from its super-chunk and re-applies the delta. `serializeRuntime` / `restoreRuntime` snapshot only deltas and observation memory. Restore first clears deltas, grid overrides, cached chunks and observation memory, then recreates observation chunks (`seen`, `hiddenTicks`, `mutations`) from the snapshot.
 
 ## Sound sources
@@ -81,12 +83,14 @@ Dressing emits one `SoundSource` per live fixture (kind `hum`, 120 Hz, gain 1 or
 | File | Role |
 | --- | --- |
 | `src/app/main.ts` | State, top bar, mode switch, side panel rendering, graph/runtime export, wiring. |
-| `src/app/inspector.ts` | Canvas map: cached 128 px super-chunk tiles per overlay, vector markers, pan/zoom/select, view callback that drives observation memory. |
-| `src/app/walk.ts` | Software raycaster (320 columns, DDA walls, floor/ceiling casting with zbuffer, billboard sprites), movement and collision, triggers and pockets, observation + unstable stepping, HUD. |
+| `src/app/inspector.ts` | Canvas map: cached Uint32 super-chunk tiles per overlay (at most 4 new tiles per frame), batched vector markers, pan/zoom/select, debounced view callback that drives observation memory. Missing plans draw as placeholders, never generated in the draw loop. |
+| `src/app/walk.ts` | Software raycaster (320 columns, DDA walls, floor/ceiling casting with zbuffer, billboard sprites), movement and collision, triggers and pockets, observation + capped unstable stepping, HUD. Uses a 3x3 grid of prepared plans, integer hashes, dirty-flag rendering and per-fixture flicker pools. |
+| `src/app/scLoader.ts` | Background super-chunk loader: worker pool, priority queues per view (`walk`, `inspector`), ready cache, LRU, main-thread fallback when workers are unavailable. |
+| `src/app/sc.worker.ts` | Worker entry: builds one `World` from the shared options and returns its plans. |
 | `src/app/audio.ts` | WebAudio 120 Hz hum with four positional voices, buzz/flicker modulation and a brown-noise bed. |
 | `src/app/styles.css` | Layout, panel, walk HUD, VHS overlay. |
 
-The walker does not import private engine state. It uses `getChunk`, `getSuperChunk`, `getPocket`, `cellTypeAt`, `roomIdAt`, `findTriggerWorld`, `useLink`, `updateObservation`, `stepUnstable`, `overridesInSuperChunk` and `pendingUnstableChunks`.
+The walker does not import private engine state. It uses `getChunk`, `getSuperChunk`, `peekSuperChunk`, `getPocket`, `cellTypeAt`, `roomIdAt`, `findTriggerWorld`, `useLink`, `updateObservation`, `stepUnstable`, `overridesInSuperChunk` and `pendingUnstableChunks`.
 
 ## Extending the data
 
