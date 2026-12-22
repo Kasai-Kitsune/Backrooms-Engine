@@ -6,7 +6,7 @@ A small browser prototype sits on top of the engine: a 2D **Inspector** (map ove
 
 **Run it in your browser:** https://kasai-kitsune.github.io/Backrooms-Engine/
 
-The site is built by GitHub Actions and deployed from `dist/` to GitHub Pages on every push to `main` (`.github/workflows/deploy.yml`). The build uses relative asset paths, so the same `dist/` works at a domain root or under the project path.
+The site is built by GitHub Actions and deployed from `dist/` to GitHub Pages on every push to `main` (`.github/workflows/deploy.yml`, Node 22, tests must pass first). Keep **Settings → Pages → Build and deployment → Source** set to **GitHub Actions**. If it is set to "Deploy from a branch: main", GitHub serves the raw source and the page stays blank. The build uses relative asset paths, so the same `dist/` works at a domain root or under the project path.
 
 ## Quick start
 
