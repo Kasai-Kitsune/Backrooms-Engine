@@ -76,7 +76,7 @@ type Mode = 'map' | 'walk';
 type PanelTab = 'sc' | 'errors' | 'links' | 'chunk' | 'graph';
 
 // A larger cache keeps nearby super-chunks resident while the inspector and the walk view share them.
-let world = new World({ seed: 'prototype-1', entryMode: 'per-run', applyErrors: true, cacheSize: 512 });
+let world = new World({ seed: 'prototype-1', entryMode: 'per-run', applyErrors: true, cacheSize: 768 });
 let scLoader: ScLoader | null = null;
 let mode: Mode = 'map';
 let panelTab: PanelTab = 'sc';
@@ -690,7 +690,7 @@ function loadWorld(): void {
   lastStepNote = '';
   lastStatus = null;
   try {
-    world = new World({ seed, entryMode, applyErrors, cacheSize: 512 });
+    world = new World({ seed, entryMode, applyErrors, cacheSize: 768 });
   } catch (err) {
     hoverInfo.textContent = `World creation failed: ${String(err)}`;
     console.error(err);

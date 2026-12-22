@@ -149,7 +149,9 @@ export interface InspectorSelection {
 const TILE = 128;
 const MIN_ZOOM = 0.45;
 const MAX_ZOOM = 16;
-const TILE_CACHE_LIMIT = 420;
+/** Visible super-chunk limit: the minimum zoom adapts so large canvases stay under the caches. */
+const VIEW_SC_BUDGET = 360;
+const TILE_CACHE_LIMIT = 600;
 const TILES_PER_FRAME = 4;
 /** Fixed column, dark floor, dark wall colours (packed inputs). */
 const COL_R = 232;
@@ -187,7 +189,6 @@ export class Inspector {
   private humDefault: number[] = [];
   private humBuzz: number[] = [];
   private errMinor: number[] = [];
-  private missingLabel = '';
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -200,6 +201,12 @@ export class Inspector {
     this.ro.observe(canvas.parentElement ?? canvas);
     this.bindEvents();
     this.resize();
+  }
+
+  /** Smallest zoom allowed for this canvas: keeps visible super-chunks within the cache limits. */
+  private minZoom(): number {
+    const byArea = Math.sqrt((this.w * this.h) / (VIEW_SC_BUDGET * 128 * 128));
+    return Math.max(MIN_ZOOM, byArea);
   }
 
   /* ---------------- public API ---------------- */
@@ -260,7 +267,7 @@ export class Inspector {
   focusOn(gx: number, gy: number, ppm?: number): void {
     this.cx = gx + 0.5;
     this.cy = gy + 0.5;
-    if (ppm !== undefined) this.ppm = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, ppm));
+    if (ppm !== undefined) this.ppm = Math.max(this.minZoom(), Math.min(MAX_ZOOM, ppm));
     this.requestDraw();
     this.notifyView(true);
   }
@@ -285,7 +292,7 @@ export class Inspector {
   }
 
   zoomBy(factor: number): void {
-    this.ppm = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.ppm * factor));
+    this.ppm = Math.max(this.minZoom(), Math.min(MAX_ZOOM, this.ppm * factor));
     this.requestDraw();
     this.notifyView(false);
   }
@@ -308,6 +315,7 @@ export class Inspector {
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
     this.w = rect.width;
     this.h = rect.height;
+    this.ppm = Math.max(this.minZoom(), this.ppm);
     this.canvas.width = Math.round(this.w * this.dpr);
     this.canvas.height = Math.round(this.h * this.dpr);
     this.requestDraw();
@@ -378,7 +386,7 @@ export class Inspector {
         const py = e.clientY - rect.top;
         const [wx, wy] = this.worldOf(px, py);
         const factor = Math.exp(-e.deltaY * 0.0014);
-        this.ppm = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.ppm * factor));
+        this.ppm = Math.max(this.minZoom(), Math.min(MAX_ZOOM, this.ppm * factor));
         // Keep the world point under the cursor fixed.
         this.cx = wx - (px - this.w / 2) / this.ppm;
         this.cy = wy - (py - this.h / 2) / this.ppm;
@@ -1043,10 +1051,6 @@ export class Inspector {
       ctx.restore();
     }
 
-    if (missing.length && missing.length <= 12) {
-      const label = `generating ${missing.length} super-chunk${missing.length === 1 ? '' : 's'}…`;
-      if (label !== this.missingLabel) this.missingLabel = label;
-    }
     if (this.tileDeferred) this.requestDraw();
   }
 

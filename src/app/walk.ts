@@ -7,8 +7,8 @@
 //   Neighbour plans are treated as solid dark until they arrive, so a frame never waits on one.
 // - Floor, ceiling and wall shading use integer hashes and fixed-point colour maths; no sines
 //   and no Map lookups per pixel.
-// - Flicker is per fixture: one lamp drops out and dims its own light pool (about 6 m). There is
-//   no global flicker multiplier, so the whole screen never flashes.
+// - Flicker is per fixture: one lamp drops out and dims only a small pool about its own footprint
+//   (2.7 m). There is no global flicker multiplier, so the whole screen never flashes.
 // - While nothing moves, the view redraws only a few times a second (flicker and audio stay alive).
 import {
   World,
@@ -80,7 +80,6 @@ interface FamColors {
 }
 
 interface Prepared {
-  empty: boolean;
   pocket: boolean;
   ox: number;
   oy: number;
@@ -221,6 +220,7 @@ export class WalkMode {
   private brightScKey = '';
 
   private overrides = new Map<number, { type: number; roomId: number }>();
+  private overrideVer = -1;
   /** Per-room base brightness for the current super-chunk, indexed by room id. */
   private bright = new Float32Array(0);
   /** Flickering fixtures that are dark this frame: local light pools, not a screen-wide flash. */
@@ -265,7 +265,6 @@ export class WalkMode {
       ceilPat: 'drop',
     };
     this.voidPrep = {
-      empty: true,
       pocket: false,
       ox: 0,
       oy: 0,
@@ -295,6 +294,7 @@ export class WalkMode {
     this.currentSC = null;
     this.currentPrep = null;
     this.brightScKey = '';
+    this.overrideVer = -1;
     this.announced.clear();
     this.resetToSpawn();
     this.callbacksStatus();
@@ -568,50 +568,28 @@ export class WalkMode {
     }));
   }
 
-  private getPrep(sc: SuperChunk): Prepared {
-    const hit = this.prepCache.get(sc);
-    if (hit) return hit;
-    const colors = this.buildColors(sc.kit);
+  /** Shared preparation for a world super-chunk plan or a pocket plan. */
+  private buildPrepared(
+    plan: {
+      kit: KitId;
+      rooms: Room[];
+      materialFamily: { lower: number; upper: number; blend: number };
+      cellType: Uint8Array;
+      roomId: Int16Array;
+    },
+    size: number,
+    ox: number,
+    oy: number,
+    pocket: boolean,
+  ): Prepared {
+    const colors = this.buildColors(plan.kit);
     let maxRoom = 0;
-    for (const r of sc.rooms) maxRoom = Math.max(maxRoom, r.id);
+    for (const r of plan.rooms) maxRoom = Math.max(maxRoom, r.id);
     const fam = new Int16Array(maxRoom + 1);
     const ceil = new Float32Array(maxRoom + 1);
     ceil.fill(NOMINAL_CEIL);
-    const { lower, upper, blend } = sc.materialFamily;
-    for (const r of sc.rooms) {
-      let f = r.materialOverride;
-      if (f === undefined) {
-        f = blend <= 0.02 ? lower : blend >= 0.98 ? upper : hashNum(r.id * 7.13 + 1.7) < blend ? upper : lower;
-      }
-      fam[r.id] = Math.max(0, Math.min(4, f));
-      ceil[r.id] = r.ceiling;
-    }
-    const p: Prepared = {
-      empty: false,
-      pocket: false,
-      ox: sc.sx * 128,
-      oy: sc.sy * 128,
-      size: 128,
-      kitId: sc.kit,
-      cellType: sc.cellType,
-      roomId: sc.roomId,
-      fam,
-      ceil,
-      colors,
-    };
-    this.prepCache.set(sc, p);
-    return p;
-  }
-
-  private buildPocketPrep(pocket: Pocket): Prepared {
-    const colors = this.buildColors(pocket.kit);
-    let maxRoom = 0;
-    for (const r of pocket.rooms) maxRoom = Math.max(maxRoom, r.id);
-    const fam = new Int16Array(maxRoom + 1);
-    const ceil = new Float32Array(maxRoom + 1);
-    ceil.fill(NOMINAL_CEIL);
-    const { lower, upper, blend } = pocket.materialFamily;
-    for (const r of pocket.rooms) {
+    const { lower, upper, blend } = plan.materialFamily;
+    for (const r of plan.rooms) {
       let f = r.materialOverride;
       if (f === undefined) {
         f = blend <= 0.02 ? lower : blend >= 0.98 ? upper : hashNum(r.id * 7.13 + 1.7) < blend ? upper : lower;
@@ -620,18 +598,29 @@ export class WalkMode {
       ceil[r.id] = r.ceiling;
     }
     return {
-      empty: false,
-      pocket: true,
-      ox: 0,
-      oy: 0,
-      size: pocket.size,
-      kitId: pocket.kit,
-      cellType: pocket.cellType,
-      roomId: pocket.roomId,
+      pocket,
+      ox,
+      oy,
+      size,
+      kitId: plan.kit,
+      cellType: plan.cellType,
+      roomId: plan.roomId,
       fam,
       ceil,
       colors,
     };
+  }
+
+  private getPrep(sc: SuperChunk): Prepared {
+    const hit = this.prepCache.get(sc);
+    if (hit) return hit;
+    const p = this.buildPrepared(sc, 128, sc.sx * 128, sc.sy * 128, false);
+    this.prepCache.set(sc, p);
+    return p;
+  }
+
+  private buildPocketPrep(pocket: Pocket): Prepared {
+    return this.buildPrepared(pocket, pocket.size, 0, 0, true);
   }
 
   private scKey(sx: number, sy: number): string {
@@ -714,6 +703,12 @@ export class WalkMode {
 
   private ensureGrid(gx: number, gy: number): void {
     if (this.space.kind !== 'world') return;
+    // Alcove overrides can change outside the walker (map "step unstable" while Walk is paused).
+    if (this.overrideVer !== this.world.overrideVersion) {
+      this.overrideVer = this.world.overrideVersion;
+      this.refreshOverrides();
+      this.dirty = true;
+    }
     const sx = floorDiv(gx, 128);
     const sy = floorDiv(gy, 128);
     if (sx === this.gridSx && sy === this.gridSy) return;
@@ -723,8 +718,27 @@ export class WalkMode {
     this.loadScNow(sx, sy);
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
-        this.prepGrid[(dy + 1) * 3 + (dx + 1)] = this.preps.get(this.scKey(sx + dx, sy + dy)) ?? null;
+        const nsx = sx + dx;
+        const nsy = sy + dy;
+        const key = this.scKey(nsx, nsy);
+        let prep = this.preps.get(key) ?? null;
+        if (!prep) {
+          // A neighbour can already sit in the loader or World cache (after map use, for example).
+          // Take it over instead of showing dark until a worker delivers it again.
+          const sc = this.loader?.peek(nsx, nsy) ?? this.world.peekSuperChunk(nsx, nsy) ?? null;
+          if (sc) {
+            this.world.adoptSuperChunk(sc);
+            prep = this.getPrep(sc);
+            this.preps.set(key, prep);
+          }
+        }
+        this.prepGrid[(dy + 1) * 3 + (dx + 1)] = prep;
       }
+    }
+    while (this.preps.size > 24) {
+      const first = this.preps.keys().next().value;
+      if (first === undefined) break;
+      this.preps.delete(first);
     }
     this.issueWanted();
     const curPrep = this.prepGrid[4];
@@ -886,7 +900,6 @@ export class WalkMode {
       } else if (tr.destWorld) {
         this.leavePocketToWorld(tr.destWorld.sx, tr.destWorld.sy, tr.destWorld.cell);
         this.toast(`${tr.link.kind}: the loop closes on itself.`);
-        this.ensureGrid(Math.floor(this.px), Math.floor(this.py));
       }
     } else if (this.space.kind === 'pocket' && this.pocketReturn && this.activeLinkId) {
       const link = this.world.getLink(this.activeLinkId);
@@ -1338,6 +1351,9 @@ export class WalkMode {
       const famIdx = rid >= 0 ? Math.max(0, Math.min(4, hostPrep.fam[rid] ?? 0)) : 0;
       const fc = hostPrep.colors[famIdx] ?? hostPrep.colors[0];
       const ceilH = rid >= 0 ? hostPrep.ceil[rid] || NOMINAL_CEIL : NOMINAL_CEIL;
+      // The ceiling pass projects a plane at NOMINAL_CEIL. Walls reach at least that high so low
+      // ceilings meet it without a dark band; taller rooms keep their full wall.
+      const topH = ceilH > NOMINAL_CEIL ? ceilH : NOMINAL_CEIL;
       const br = this.lightForRoom(rid, hostPrep);
       const hitX = px + perp * rayX;
       const hitY = py + perp * rayY;
@@ -1359,7 +1375,7 @@ export class WalkMode {
       wallX -= Math.floor(wallX);
       const sideShade = side === 1 ? 0.8 : 1;
       const baseLight = (0.06 + 0.94 * fog(perp)) * br * sideShade * poolMul;
-      const top = horizon - (f * (ceilH - EYE)) / perp;
+      const top = horizon - (f * (topH - EYE)) / perp;
       const bottom = horizon + (f * EYE) / perp;
       let y0 = Math.ceil(top);
       if (y0 < 0) y0 = 0;

@@ -28,7 +28,7 @@ interface WorkerReply {
   message?: string;
 }
 
-const READY_LIMIT = 400;
+const READY_LIMIT = 600;
 const KEY_SEP = ',';
 
 /** Parse "sx,sy" into coordinates. */
@@ -77,10 +77,6 @@ export class ScLoader {
     return this.peekKey(`${sx}${KEY_SEP}${sy}`);
   }
 
-  has(sx: number, sy: number): boolean {
-    return this.peek(sx, sy) !== null;
-  }
-
   /** Replace the set of chunks one view wants, with a priority per key (lower builds first). */
   setWanted(owner: WantedOwner, wanted: Map<string, number>): void {
     if (this.disposed) return;
@@ -91,18 +87,6 @@ export class ScLoader {
   clearWanted(owner: WantedOwner): void {
     if (this.disposed) return;
     delete this.wanted[owner];
-    this.pump();
-  }
-
-  /** Add or refresh one wanted chunk. */
-  request(owner: WantedOwner, sx: number, sy: number, priority = 0): void {
-    if (this.disposed) return;
-    let m = this.wanted[owner];
-    if (!m) {
-      m = new Map();
-      this.wanted[owner] = m;
-    }
-    m.set(`${sx}${KEY_SEP}${sy}`, priority);
     this.pump();
   }
 
@@ -262,9 +246,9 @@ export class ScLoader {
     }
   }
 
-  /** Without workers, build wanted chunks on this thread (capped per call to limit long stalls). */
+  /** Without workers, build wanted chunks on this thread (one per call to limit long stalls). */
   private pumpFallback(): void {
-    let budget = 4;
+    let budget = 1;
     for (const owner of Object.keys(this.wanted) as WantedOwner[]) {
       const m = this.wanted[owner];
       if (!m) continue;
