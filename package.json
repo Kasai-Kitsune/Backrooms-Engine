@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "description": "Deterministic endless-interior world engine (Backrooms, 1989-1990), with prototypes.",
+  "engines": {
+    "node": ">=20.19"
+  },
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 3000",
     "build": "tsc --noEmit && vite build",

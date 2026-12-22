@@ -1,10 +1,12 @@
 # Backrooms Engine (plan v0.3)
 
-A deterministic, endless-interior world-generation engine for an abandoned-office Backrooms space, built from scratch in TypeScript with zero runtime dependencies. It covers the full engine described in `backrooms-engine plan.md`: area fields, super-chunk copies, room-and-door graphs, pockets and links, the error layer, stability and deltas, sound sources, and validation with retry.
+A deterministic, endless-interior world-generation engine for an abandoned-office Backrooms space, built from scratch in TypeScript with zero runtime dependencies. It covers the full engine described in [the plan](docs/backrooms-engine-plan.md) (v0.3): area fields, super-chunk copies, room-and-door graphs, pockets and links, the error layer, stability and deltas, sound sources, and validation with retry.
 
 A small browser prototype sits on top of the engine: a 2D **Inspector** (map overlays, error log, links, chunks, graph export) and a first-person **Walk** view (software raycaster, hum audio, pocket links, VHS filter). Neither one is a game; there is no playable content.
 
 ## Quick start
+
+Needs Node.js 20.19 or newer (required by Vite 7).
 
 ```bash
 npm install
@@ -13,6 +15,8 @@ npm test           # 66 engine tests (Vitest)
 npm run typecheck  # tsc --noEmit
 npm run build      # typecheck + production bundle in dist/
 ```
+
+If port 3000 is in use, run `npm run dev -- --port 3001` (or any free port).
 
 Dev-only probes (not part of the build):
 
@@ -24,6 +28,8 @@ npx vite-node scripts/smoke.ts      # one-super-chunk smoke test
 ```
 
 ## Using the engine
+
+Sketch of the main calls (not a full program; check the types for each return value):
 
 ```ts
 import { World } from './src/core';
@@ -44,8 +50,11 @@ const hit = world.findTriggerWorld(info.sx, info.sy, info.ly * 128 + info.lx);
 if (hit) world.useLink(hit.linkId);       // saved as a delta
 
 world.openDoor(65, 64);
-world.takeItem(propId, cx, cy);
-world.moveProp(propId, cx, cy, x, y);
+const item = world.getChunk(3, 2).props[0];
+if (item) {
+  world.takeItem(item.id, 3, 2);
+  world.moveProp(item.id, 3, 2, item.x, item.y); // x, y are chunk-local cells
+}
 const saved = world.serializeRuntime();   // deltas + observation memory only
 ```
 
@@ -89,6 +98,7 @@ src/core/             engine (no DOM dependencies)
 src/app/              browser prototype (inspector, walk, audio, styles)
 tests/                core.test.ts, errors.test.ts, world.test.ts
 docs/ARCHITECTURE.md  module map, pipeline, seeds, extension guide
+docs/backrooms-engine-plan.md  the v0.3 design plan
 scripts/              dev probes
 ```
 
