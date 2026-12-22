@@ -1,0 +1,179 @@
+{
+  "id": "pool_rooms",
+  "name": "Pool rooms",
+  "bias": 0.98,
+  "color": "#62b7c4",
+  "palette": {
+    "wall": "pool_tile_white",
+    "floor": "pool_tile_floor",
+    "ceiling": "drop_tile_troffer_2x4"
+  },
+  "families": [
+    {
+      "name": "wallpaper",
+      "wall": {
+        "id": "pool_tile_white",
+        "color": "#cfe0de",
+        "pattern": "pooltile"
+      },
+      "floor": {
+        "id": "pool_tile_floor",
+        "color": "#7fa6ad",
+        "pattern": "tile"
+      },
+      "ceiling": {
+        "id": "acoustic_tile",
+        "color": "#dde5e3",
+        "pattern": "drop"
+      }
+    },
+    {
+      "name": "beige_tile",
+      "wall": {
+        "id": "beige_tile",
+        "color": "#c6dcda",
+        "pattern": "tile"
+      },
+      "floor": {
+        "id": "wet_pool_tile",
+        "color": "#86adb2",
+        "pattern": "tile"
+      },
+      "ceiling": {
+        "id": "acoustic_tile",
+        "color": "#dce5e2",
+        "pattern": "drop"
+      }
+    },
+    {
+      "name": "painted_block",
+      "wall": {
+        "id": "aqua_pool_tile",
+        "color": "#b8d0cf",
+        "pattern": "pooltile"
+      },
+      "floor": {
+        "id": "wet_pool_tile",
+        "color": "#6f999f",
+        "pattern": "tile"
+      },
+      "ceiling": {
+        "id": "acoustic_tile",
+        "color": "#d4e0de",
+        "pattern": "drop"
+      }
+    },
+    {
+      "name": "concrete",
+      "wall": {
+        "id": "damp_pool_concrete",
+        "color": "#a9c3c4",
+        "pattern": "concrete"
+      },
+      "floor": {
+        "id": "wet_pool_tile",
+        "color": "#6e9197",
+        "pattern": "tile"
+      },
+      "ceiling": {
+        "id": "acoustic_tile",
+        "color": "#cfdcdc",
+        "pattern": "drop"
+      }
+    },
+    {
+      "name": "pool_tile",
+      "wall": {
+        "id": "pool_tile_white",
+        "color": "#dbe8e7",
+        "pattern": "pooltile"
+      },
+      "floor": {
+        "id": "pool_tile_floor",
+        "color": "#8fb8bd",
+        "pattern": "tile"
+      },
+      "ceiling": {
+        "id": "acoustic_tile",
+        "color": "#dfe8e7",
+        "pattern": "drop"
+      }
+    }
+  ],
+  "ceilingHeight": [
+    2.8,
+    3.3
+  ],
+  "ceilingByFunction": {
+    "pool_hall": [
+      4.6,
+      6.2
+    ],
+    "lobby": [
+      3.0,
+      3.6
+    ],
+    "locker_room": [
+      2.8,
+      3.2
+    ]
+  },
+  "plan": {
+    "roomMin": 10,
+    "roomMax": 42,
+    "wallDensity": [
+      0.15,
+      0.85
+    ],
+    "loopChance": 0.45,
+    "openness": 0.7,
+    "pillarChance": 0.55,
+    "functions": {
+      "office": 0.3,
+      "meeting_room": 0.02,
+      "break_room": 0.4,
+      "stockroom": 0.4,
+      "restroom": 1.5,
+      "janitor_closet": 0.8,
+      "electrical_room": 0.5,
+      "loading_bay": 0.02,
+      "stairwell": 0.8,
+      "corridor": 1.6,
+      "lobby": 1.5,
+      "store_floor": 0.02,
+      "checkout": 0.02,
+      "pool_hall": 5,
+      "locker_room": 2
+    }
+  },
+  "light": {
+    "states": {
+      "steady": 0.6,
+      "flicker": 0.14,
+      "buzz": 0.14,
+      "dead": 0.12
+    },
+    "tempRange": [
+      3600,
+      5600
+    ]
+  },
+  "errors": {
+    "ratePerRoom": 0.125,
+    "farMultiplier": 2.0,
+    "weights": {
+      "rescale": 3.2,
+      "clone": 3,
+      "mismatch": 2.8,
+      "warp": 4,
+      "decay": 3.2,
+      "bad_copy": 3,
+      "omit": 0.8,
+      "fuse": 0.8,
+      "populate": 0.2
+    }
+  },
+  "stability": {
+    "stableFraction": 0.9
+  }
+}

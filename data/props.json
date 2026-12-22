@@ -1,0 +1,73 @@
+{
+  "catalog": {
+    "desk": { "id": "desk", "name": "Steel office desk", "kind": "floor", "size": [2, 1], "height": 0.76, "placement": "wall", "collide": true, "year": 1978, "sprite": "desk" },
+    "filing_cabinet": { "id": "filing_cabinet", "name": "Two-drawer filing cabinet", "kind": "floor", "size": [1, 1], "height": 1.32, "placement": "wall", "collide": true, "year": 1974, "sprite": "cabinet" },
+    "conference_table": { "id": "conference_table", "name": "Laminate conference table", "kind": "floor", "size": [4, 2], "height": 0.76, "placement": "center", "collide": true, "year": 1981, "sprite": "table" },
+    "break_table": { "id": "break_table", "name": "Break room table", "kind": "floor", "size": [3, 2], "height": 0.76, "placement": "center", "collide": true, "year": 1976, "sprite": "table" },
+    "office_chair": { "id": "office_chair", "name": "Swivel office chair", "kind": "floor", "size": [1, 1], "height": 0.92, "placement": "center", "collide": false, "year": 1980, "sprite": "chair" },
+    "folding_chair": { "id": "folding_chair", "name": "Metal folding chair", "kind": "floor", "size": [1, 1], "height": 0.84, "placement": "wall", "collide": false, "year": 1977, "sprite": "chair" },
+    "box_stack": { "id": "box_stack", "name": "Stack of cardboard boxes", "kind": "floor", "size": [1, 1], "height": 1.12, "placement": "wall", "collide": true, "year": 1983, "sprite": "boxes" },
+    "metal_shelving": { "id": "metal_shelving", "name": "Steel storage shelving", "kind": "floor", "size": [3, 1], "height": 1.86, "placement": "wall", "collide": true, "year": 1975, "sprite": "shelf" },
+    "pallet": { "id": "pallet", "name": "Wooden pallet", "kind": "floor", "size": [2, 2], "height": 0.18, "placement": "wall", "collide": false, "year": 1971, "sprite": "pallet" },
+    "counter": { "id": "counter", "name": "Break room counter", "kind": "floor", "size": [4, 1], "height": 0.93, "placement": "wall", "collide": true, "year": 1979, "sprite": "counter" },
+    "locker_bank": { "id": "locker_bank", "name": "Row of steel lockers", "kind": "floor", "size": [3, 1], "height": 1.84, "placement": "wall", "collide": true, "year": 1972, "sprite": "locker" },
+    "bench": { "id": "bench", "name": "Slatted bench", "kind": "floor", "size": [3, 1], "height": 0.46, "placement": "wall", "collide": true, "year": 1976, "sprite": "bench" },
+    "lounge_chair": { "id": "lounge_chair", "name": "Vinyl lounge chair", "kind": "floor", "size": [1, 1], "height": 0.8, "placement": "center", "collide": false, "year": 1982, "sprite": "lounge" },
+    "potted_plant": { "id": "potted_plant", "name": "Potted ficus", "kind": "floor", "size": [1, 1], "height": 1.3, "placement": "center", "collide": false, "year": 1979, "sprite": "plant" },
+    "wastebasket": { "id": "wastebasket", "name": "Wastebasket", "kind": "floor", "size": [1, 1], "height": 0.44, "placement": "wall", "collide": false, "year": 1984, "sprite": "basket" },
+    "water_cooler": { "id": "water_cooler", "name": "Bottled water cooler", "kind": "floor", "size": [1, 1], "height": 1.12, "placement": "wall", "collide": true, "year": 1986, "sprite": "cooler" },
+    "mop_bucket": { "id": "mop_bucket", "name": "Mop bucket and wringer", "kind": "floor", "size": [1, 1], "height": 0.72, "placement": "wall", "collide": false, "year": 1980, "sprite": "bucket" },
+    "checkout_counter": { "id": "checkout_counter", "name": "Checkout counter with register", "kind": "floor", "size": [4, 1], "height": 0.96, "placement": "wall", "collide": true, "year": 1985, "sprite": "counter" },
+    "clothing_rack": { "id": "clothing_rack", "name": "Chrome clothing rack", "kind": "floor", "size": [3, 1], "height": 1.52, "placement": "wall", "collide": true, "year": 1984, "sprite": "rack" },
+    "display_shelf": { "id": "display_shelf", "name": "Retail display shelf", "kind": "floor", "size": [3, 1], "height": 1.42, "placement": "wall", "collide": true, "year": 1986, "sprite": "shelf" },
+    "pool_chair": { "id": "pool_chair", "name": "White plastic pool chair", "kind": "floor", "size": [1, 1], "height": 0.76, "placement": "wall", "collide": false, "year": 1987, "sprite": "lounge" },
+    "street_lamp": { "id": "street_lamp", "name": "Park lamp post", "kind": "floor", "size": [1, 1], "height": 2.25, "placement": "center", "collide": true, "year": 1970, "sprite": "lamp" },
+    "planter_box": { "id": "planter_box", "name": "Planter box with artificial hedge", "kind": "floor", "size": [3, 1], "height": 0.86, "placement": "wall", "collide": true, "year": 1988, "sprite": "planter" },
+
+    "wall_clock": { "id": "wall_clock", "name": "Round wall clock", "kind": "wall", "size": [1, 1], "height": 0.42, "placement": "wall", "collide": false, "year": 1979, "sprite": "clock", "z": 2.02 },
+    "calendar": { "id": "calendar", "name": "Wall calendar", "kind": "wall", "size": [1, 1], "height": 0.5, "placement": "wall", "collide": false, "year": 1989, "sprite": "calendar", "z": 1.62 },
+    "notice_board": { "id": "notice_board", "name": "Cork notice board", "kind": "wall", "size": [2, 1], "height": 0.62, "placement": "wall", "collide": false, "year": 1980, "sprite": "board", "z": 1.6 },
+    "exit_sign": { "id": "exit_sign", "name": "Lit EXIT sign", "kind": "wall", "size": [1, 1], "height": 0.32, "placement": "wall", "collide": false, "year": 1985, "sprite": "exit", "z": 2.22 },
+    "framed_print": { "id": "framed_print", "name": "Framed corporate print", "kind": "wall", "size": [1, 1], "height": 0.56, "placement": "wall", "collide": false, "year": 1977, "sprite": "print", "z": 1.68 },
+    "payphone": { "id": "payphone", "name": "Wall payphone", "kind": "wall", "size": [1, 1], "height": 0.6, "placement": "wall", "collide": false, "year": 1981, "sprite": "phone", "z": 1.42 },
+    "fire_extinguisher": { "id": "fire_extinguisher", "name": "Fire extinguisher", "kind": "wall", "size": [1, 1], "height": 0.56, "placement": "wall", "collide": false, "year": 1983, "sprite": "extinguisher", "z": 1.15 },
+    "whiteboard": { "id": "whiteboard", "name": "Whiteboard", "kind": "wall", "size": [2, 1], "height": 0.72, "placement": "wall", "collide": false, "year": 1986, "sprite": "board", "z": 1.55 },
+
+    "stairs": { "id": "stairs", "name": "Stair flight to a pocket", "kind": "floor", "size": [2, 2], "height": 1.0, "placement": "center", "collide": false, "year": 1975, "sprite": "stairs", "errorOnly": true },
+    "calendar_feb29_1990": { "id": "calendar_feb29_1990", "name": "Wall calendar, February 1990", "kind": "wall", "size": [1, 1], "height": 0.5, "placement": "wall", "collide": false, "year": 1990, "sprite": "calendar", "z": 1.62, "errorOnly": true },
+    "label_1973": { "id": "label_1973", "name": "Manufacturer plate dated 1973", "kind": "wall", "size": [1, 1], "height": 0.22, "placement": "wall", "collide": false, "year": 1973, "sprite": "label", "z": 1.95, "errorOnly": true },
+    "lcd_monitor": { "id": "lcd_monitor", "name": "Flat LCD monitor", "kind": "floor", "size": [1, 1], "height": 0.4, "placement": "wall", "collide": false, "year": 2005, "sprite": "monitor", "errorOnly": true },
+    "led_work_light": { "id": "led_work_light", "name": "LED work light", "kind": "floor", "size": [1, 1], "height": 0.3, "placement": "wall", "collide": false, "year": 2014, "sprite": "worklight", "errorOnly": true },
+    "energy_drink_can": { "id": "energy_drink_can", "name": "Tall energy drink can", "kind": "floor", "size": [1, 1], "height": 0.17, "placement": "wall", "collide": false, "year": 2002, "sprite": "can", "errorOnly": true }
+  },
+  "byFunction": {
+    "office": { "fill": 0.2, "items": { "desk": 3, "office_chair": 2.5, "filing_cabinet": 2, "box_stack": 0.8, "wastebasket": 1, "potted_plant": 0.5, "water_cooler": 0.2, "wall_clock": 0.8, "calendar": 0.8, "framed_print": 0.6, "whiteboard": 0.2 } },
+    "meeting_room": { "fill": 0.2, "items": { "conference_table": 3, "folding_chair": 2.5, "whiteboard": 1.6, "framed_print": 0.8, "wall_clock": 0.6, "box_stack": 0.4, "wastebasket": 0.5 } },
+    "break_room": { "fill": 0.22, "items": { "break_table": 3, "folding_chair": 2, "counter": 1.8, "water_cooler": 1.6, "wastebasket": 1, "wall_clock": 0.8, "calendar": 0.8, "notice_board": 0.8, "box_stack": 0.4, "framed_print": 0.3 } },
+    "stockroom": { "fill": 0.22, "items": { "metal_shelving": 4, "box_stack": 3.5, "pallet": 1.8, "folding_chair": 0.4, "fire_extinguisher": 0.3, "notice_board": 0.3 } },
+    "restroom": { "fill": 0.12, "items": { "wastebasket": 1, "wall_clock": 0.2, "framed_print": 0.3, "notice_board": 0.2, "potted_plant": 0.2 } },
+    "janitor_closet": { "fill": 0.3, "items": { "mop_bucket": 4, "metal_shelving": 2, "box_stack": 1, "fire_extinguisher": 0.5 } },
+    "electrical_room": { "fill": 0.2, "items": { "metal_shelving": 3, "box_stack": 1.5, "fire_extinguisher": 0.8, "notice_board": 0.5 } },
+    "loading_bay": { "fill": 0.18, "items": { "pallet": 3.5, "box_stack": 3, "metal_shelving": 1.5, "folding_chair": 0.3, "wall_clock": 0.6, "fire_extinguisher": 0.5 } },
+    "stairwell": { "fill": 0.08, "items": { "fire_extinguisher": 0.8, "notice_board": 0.4, "framed_print": 0.5, "wall_clock": 0.4 } },
+    "corridor": { "fill": 0.07, "items": { "wastebasket": 0.5, "potted_plant": 1.2, "bench": 1, "water_cooler": 0.4, "framed_print": 1.2, "exit_sign": 1.8, "notice_board": 0.6, "fire_extinguisher": 0.8, "wall_clock": 0.5, "box_stack": 0.4 } },
+    "lobby": { "fill": 0.17, "items": { "bench": 2, "lounge_chair": 2.2, "potted_plant": 2, "counter": 1, "framed_print": 1.6, "exit_sign": 1, "payphone": 0.9, "wall_clock": 0.6, "wastebasket": 0.6, "display_shelf": 0.5 } },
+    "store_floor": { "fill": 0.18, "items": { "clothing_rack": 3.5, "display_shelf": 3, "checkout_counter": 0.8, "box_stack": 0.8, "potted_plant": 0.4, "exit_sign": 0.8, "framed_print": 0.4 } },
+    "checkout": { "fill": 0.24, "items": { "checkout_counter": 4, "display_shelf": 1.5, "box_stack": 1, "clothing_rack": 0.6, "wastebasket": 0.5, "exit_sign": 0.6, "calendar": 0.4 } },
+    "pool_hall": { "fill": 0.1, "items": { "pool_chair": 3, "bench": 2, "lounge_chair": 1.2, "metal_shelving": 0.4, "potted_plant": 0.3, "exit_sign": 0.6, "wall_clock": 0.6, "wastebasket": 0.4 } },
+    "locker_room": { "fill": 0.2, "items": { "locker_bank": 4, "bench": 3, "wastebasket": 0.8, "water_cooler": 0.6, "wall_clock": 0.6, "notice_board": 0.6, "framed_print": 0.3, "box_stack": 0.4 } }
+  },
+  "kitProps": {
+    "false_outside": {
+      "lobby": { "street_lamp": 4, "planter_box": 4, "bench": 2, "lounge_chair": 1.5 },
+      "corridor": { "street_lamp": 2.5, "bench": 2, "planter_box": 2, "potted_plant": 0.5 },
+      "break_room": { "planter_box": 1.5, "street_lamp": 1 },
+      "store_floor": { "planter_box": 2, "street_lamp": 1.5 }
+    },
+    "pool_rooms": {
+      "pool_hall": { "pool_chair": 4, "bench": 2, "metal_shelving": 0.2 },
+      "locker_room": { "locker_bank": 3, "bench": 2, "pool_chair": 1 },
+      "lobby": { "pool_chair": 1.5, "bench": 1.5 }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "backrooms-engine",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Deterministic endless-interior world engine (Backrooms, 1989-1990), with prototypes.",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 3000",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 3000",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "3.2.7"
+  }
+}

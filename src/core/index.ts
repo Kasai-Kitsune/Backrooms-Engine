@@ -1,0 +1,20 @@
+// Public API of the Backrooms engine core.
+export * from './types';
+export { World, type WorldOptions, type CellInfo, type TriggerResult, type UnstableStepResult } from './world';
+export { AreaFields, valueNoise2, fbm2, distToEntries, isSoftBorder, mixColor } from './fields';
+export { config, errorsData, propsData, sitesData, kits, kitById, KIT_IDS, FUNCTION_RULES, ROOM_FUNCTIONS, DEAD_END_FUNCTIONS } from './data';
+export { hashParts, hashNorm, hashString, resolveSeed, Rng, makeRng, subSeed, stochasticRound } from './rng';
+export * from './geometry';
+export { DeltaStore, ObservationTracker, chunkStable, LIGHT_SWAPS, emptyDelta } from './stability';
+export type { CameraView } from './stability-types';
+export { buildWorldGraph, roomNodeId, pocketNodeId } from './graph';
+export { buildScPlan, copyDepthFor, type PlanBuildInput } from './plan/scPlan';
+export { generateSuperChunk, computeStats, validateLinkCells } from './pipeline';
+export { applyErrors, computeErrorBudget, ERROR_IMPLS, missingErrorImplementations } from './errors';
+export { validateSuperChunk, validatePocketGrid } from './validation';
+export { generatePocket, parsePocketId, pocketIdOf, validatePocket } from './pockets';
+export { planSites, siteAt, entryCellOf } from './sites';
+export { clearTemplateCache, getTemplate, buildTemplate, templateKey, templateCountFor } from './plan/template';
+export { extractPassages, refreshPassages, refreshRooms, collectRoomCells, countFloor, floodFloor, isBoundaryCell, collectWallPairs, exclusiveRuns, carveDoorGap, passageGapCells } from './plan/grid';
+export { seamOpenings, openingsForEdge, stampSeams, seamCellSet } from './plan/seams';
+export { DressingSession, createDressingSession } from './dressing';

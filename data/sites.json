@@ -1,0 +1,18 @@
+{
+  "sites": [
+    {
+      "id": "threshold_chamber",
+      "name": "Threshold chamber",
+      "kind": "entry",
+      "footprint": [1, 1],
+      "builder": "threshold",
+      "built": true
+    },
+    { "id": "pit_room", "name": "Pit room", "kind": "hand_built", "footprint": [1, 1], "builder": "pit", "built": false },
+    { "id": "looping_block", "name": "Looping block", "kind": "hand_built", "footprint": [1, 1], "builder": "looping", "built": false },
+    { "id": "wall_drawing_room", "name": "Wall-drawing room", "kind": "hand_built", "footprint": [1, 1], "builder": "wall_drawing", "built": false },
+    { "id": "street_lamp_corner", "name": "Street-lamp corner", "kind": "hand_built", "footprint": [1, 1], "builder": "street_lamp", "built": false },
+    { "id": "furniture_store_copy", "name": "Furniture-store copy", "kind": "hand_built", "footprint": [1, 1], "builder": "furniture_store", "built": false },
+    { "id": "pool_room", "name": "Pool room", "kind": "hand_built", "footprint": [1, 1], "builder": "pool_room", "built": false }
+  ]
+}

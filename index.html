@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Backrooms Engine · plan v0.3</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23141619'/%3E%3Cpath d='M0 0h8v8H0zM8 8h8v8H8z' fill='%23e8c547'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="app">
+      <header id="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">BACKROOMS ENGINE</span>
+          <span class="brand-ver">plan v0.3</span>
+        </div>
+        <nav class="tabs" role="tablist" aria-label="Prototype mode">
+          <button id="tabMap" class="tab active" data-mode="map" role="tab" aria-selected="true">Inspector</button>
+          <button id="tabWalk" class="tab" data-mode="walk" role="tab" aria-selected="false">Walk</button>
+        </nav>
+        <form id="worldForm" class="world-controls" autocomplete="off">
+          <label class="field">seed
+            <input id="seedInput" type="text" spellcheck="false" value="prototype-1" aria-label="World seed" />
+          </label>
+          <label class="field">entries
+            <select id="entryMode" aria-label="Entry mode">
+              <option value="per-run">per-run (1)</option>
+              <option value="canonical">canonical (8)</option>
+            </select>
+          </label>
+          <label class="field check" title="Toggle the error layer. Layout and dressing stay the same.">
+            <input id="errorsToggle" type="checkbox" checked /> errors
+          </label>
+          <button id="loadBtn" type="submit" class="btn primary">Generate</button>
+          <button id="randomBtn" type="button" class="btn" title="New random seed">↻</button>
+        </form>
+      </header>
+
+      <main>
+        <section id="mapPane" class="pane">
+          <div id="mapWrap">
+            <canvas id="mapCanvas"></canvas>
+            <div id="mapToolbar">
+              <label class="field">overlay
+                <select id="overlaySelect" aria-label="Map overlay">
+                  <option value="kit">kit</option>
+                  <option value="function">room function</option>
+                  <option value="material">material</option>
+                  <option value="depth">copy depth</option>
+                  <option value="budget">error budget</option>
+                  <option value="decay">decay</option>
+                  <option value="stability">stability</option>
+                  <option value="errors">error rooms</option>
+                </select>
+              </label>
+              <button id="entryBtn" type="button" class="btn small" title="Center on the first entry">⌂ entry</button>
+              <label class="field check"><input id="markersToggle" type="checkbox" checked /> markers</label>
+              <label class="field check"><input id="gridToggle" type="checkbox" checked /> grid</label>
+            </div>
+            <div id="mapLegend" class="legend"></div>
+            <div id="mapLoading" class="map-loading" hidden>generating…</div>
+          </div>
+          <footer id="mapFooter">
+            <span id="hoverInfo">Hover or click a cell. Drag to pan, wheel to zoom.</span>
+            <span id="viewInfo" class="dim"></span>
+          </footer>
+        </section>
+
+        <section id="walkPane" class="pane" hidden>
+          <div id="walkWrap">
+            <canvas id="walkCanvas"></canvas>
+            <div id="vhs" aria-hidden="true"></div>
+            <div id="crosshair" aria-hidden="true"></div>
+            <div id="walkHud">
+              <div id="walkHudMain"></div>
+              <div class="walk-buttons">
+                <button id="walkSoundBtn" type="button" class="btn small">sound: off</button>
+                <button id="walkVhsBtn" type="button" class="btn small">VHS: off</button>
+                <button id="walkResetBtn" type="button" class="btn small">back to entry</button>
+              </div>
+            </div>
+            <div id="walkHint" class="walk-hint" hidden></div>
+            <div id="toast" class="toast" hidden></div>
+            <div id="walkClickHint" class="walk-click-hint">Click the view to look around · WASD move · ← → turn · E use · Shift run</div>
+          </div>
+        </section>
+
+        <aside id="sidePanel" aria-label="Inspector panel"></aside>
+      </main>
+    </div>
+    <script type="module" src="/src/app/main.ts"></script>
+  </body>
+</html>

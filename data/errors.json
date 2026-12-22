@@ -1,0 +1,49 @@
+{
+  "mutationWeights": {
+    "mirror": 2,
+    "scaleDrift": 2,
+    "deleteElement": 2,
+    "mergeRooms": 2,
+    "materialSwap": 2
+  },
+  "maxMutations": 5,
+  "mutationsPerDepthStep": 2,
+  "warpPocketKits": {
+    "pool_rooms": 4,
+    "false_outside": 1,
+    "service_industrial": 1
+  },
+  "variants": [
+    { "id": "rescale_door", "type": "rescale", "severity": "minor", "weight": 2, "description": "A doorway built to the wrong height, about 3 m under a lower ceiling." },
+    { "id": "rescale_ceiling_high", "type": "rescale", "severity": "major", "weight": 1, "description": "One room's ceiling lifts far above the kit range." },
+    { "id": "rescale_ceiling_low", "type": "rescale", "severity": "major", "weight": 1, "description": "A large hall is pressed under a ceiling barely above head height." },
+
+    { "id": "clone_stain", "type": "clone", "severity": "minor", "weight": 2, "description": "The same stain appears again in every room of the super-chunk." },
+    { "id": "clone_props", "type": "clone", "severity": "major", "weight": 1, "description": "An identical furniture arrangement repeats in another room." },
+
+    { "id": "mismatch_calendar", "type": "mismatch", "severity": "minor", "weight": 1.4, "description": "A wall calendar shows February 29, 1990. 1990 was not a leap year." },
+    { "id": "mismatch_label", "type": "mismatch", "severity": "minor", "weight": 1.2, "description": "A 1973 manufacturer label sits beside 1989 fixtures." },
+    { "id": "mismatch_anachronism", "type": "mismatch", "severity": "major", "weight": 1, "description": "An object newer than 1990 sits in the room as a time-slip." },
+
+    { "id": "warp_corner_loop", "type": "warp", "severity": "minor", "weight": 1.5, "description": "Two blind-corner cells form a silent portal loop." },
+    { "id": "warp_pocket_room", "type": "warp", "severity": "major", "weight": 1.8, "description": "A plain door leads to a separately seeded pocket room of another kit." },
+    { "id": "warp_extra_flights", "type": "warp", "severity": "major", "weight": 1, "description": "A stairwell falls for more flights than the building can hold." },
+
+    { "id": "decay_mold", "type": "decay", "severity": "minor", "weight": 1.5, "description": "Black mold gathers in the corners of one room." },
+    { "id": "decay_dead_light", "type": "decay", "severity": "minor", "weight": 1.5, "description": "One dead fixture spoils a working row of lights." },
+    { "id": "decay_bloom", "type": "decay", "severity": "major", "weight": 1, "description": "A room blooms with heavy black mold and damp." },
+
+    { "id": "bad_copy_material", "type": "bad_copy", "severity": "minor", "weight": 1.2, "description": "One room is copied with a swapped wall and floor material." },
+    { "id": "bad_copy_door_moved", "type": "bad_copy", "severity": "minor", "weight": 1.5, "description": "The same room appears again with one door sealed and another moved." },
+    { "id": "bad_copy_merge", "type": "bad_copy", "severity": "major", "weight": 1, "description": "Two rooms merge into a wider copy with a swapped material." },
+
+    { "id": "omit_sign_misdirected", "type": "omit", "severity": "minor", "weight": 1.2, "description": "An exit sign is mounted facing the wall." },
+    { "id": "omit_sealed_room", "type": "omit", "severity": "major", "weight": 1.2, "description": "A room keeps its lights and furniture but has no door." },
+
+    { "id": "fuse_desk_wall", "type": "fuse", "severity": "minor", "weight": 1.5, "description": "A steel desk sits half sunk into a wall." },
+    { "id": "fuse_cabinet_column", "type": "fuse", "severity": "minor", "weight": 1, "description": "A filing cabinet is embedded in a column." },
+    { "id": "fuse_double_desk", "type": "fuse", "severity": "major", "weight": 1, "description": "Two identical desks fuse where they overlap." },
+
+    { "id": "populate_slot", "type": "populate", "severity": "major", "weight": 1, "description": "A human-shaped slot is placed for a later game layer. No actor entity exists." }
+  ]
+}

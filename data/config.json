@@ -1,0 +1,58 @@
+{
+  "grid": {
+    "cell": 1,
+    "chunk": 32,
+    "chunksPerSuperChunk": 4,
+    "superChunk": 128,
+    "siteBlock": 512,
+    "siteSpacing": 1024
+  },
+  "plan": {
+    "roomMin": 9,
+    "roomMax": 42,
+    "leafMinSide": 9,
+    "leafMaxSide": 44,
+    "targetAreaOpen": 1500,
+    "targetAreaDense": 340,
+    "maxAttempts": 4,
+    "seamOpenings": { "min": 2, "max": 3, "widthMin": 1, "widthMax": 2 },
+    "templatesPerKit": 6
+  },
+  "fields": {
+    "kitScale": 1500,
+    "densityScale": 1400,
+    "materialScale": 1100,
+    "decayScale": 850,
+    "templateScale": 2400,
+    "errorNoiseScale": 1200,
+    "densityMin": 0.15,
+    "densityMax": 0.85
+  },
+  "errors": {
+    "noErrorRadius": 120,
+    "noMajorRadius": 250,
+    "farDistance": 500,
+    "majorRatePerRoom": 0.02
+  },
+  "stability": { "minHiddenTicks": 2 },
+  "pockets": {
+    "defaultSize": 64,
+    "warpHallSize": 96,
+    "templateDensity": 0.35,
+    "maxAttempts": 4
+  },
+  "unstable": { "alcoveLength": 2 },
+  "entries": {
+    "canonical": [
+      [0, 0],
+      [10, 6],
+      [-9, 12],
+      [9, -12],
+      [-14, -8],
+      [20, -16],
+      [-22, 14],
+      [12, 22]
+    ]
+  },
+  "unlockDepth": { "cleanDepth": 1 }
+}
