@@ -1,6 +1,9 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  // Relative asset paths: the built site works at a domain root and under a project path
+  // such as https://<user>.github.io/Backrooms-Engine/ without a rebuild.
+  base: './',
   server: {
     host: '0.0.0.0',
     port: 3000,

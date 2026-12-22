@@ -4,6 +4,10 @@ A deterministic, endless-interior world-generation engine for an abandoned-offic
 
 A small browser prototype sits on top of the engine: a 2D **Inspector** (map overlays, error log, links, chunks, graph export) and a first-person **Walk** view (software raycaster, hum audio, pocket links, VHS filter). Neither one is a game; there is no playable content.
 
+**Run it in your browser:** https://kasai-kitsune.github.io/Backrooms-Engine/
+
+The site is built by GitHub Actions and deployed from `dist/` to GitHub Pages on every push to `main` (`.github/workflows/deploy.yml`). The build uses relative asset paths, so the same `dist/` works at a domain root or under the project path.
+
 ## Quick start
 
 Needs Node.js 20.19 or newer (required by Vite 7).
