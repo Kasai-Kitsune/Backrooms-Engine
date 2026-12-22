@@ -8,28 +8,6 @@ A small browser prototype sits on top of the engine: a 2D **Inspector** (map ove
 
 The site is built by GitHub Actions and deployed from `dist/` to GitHub Pages on every push to `main` (`.github/workflows/deploy.yml`, Node 22, tests must pass first). Keep **Settings → Pages → Build and deployment → Source** set to **GitHub Actions**. If it is set to "Deploy from a branch: main", GitHub serves the raw source and the page stays blank. The build uses relative asset paths, so the same `dist/` works at a domain root or under the project path.
 
-## Quick start
-
-Needs Node.js 20.19 or newer (required by Vite 7).
-
-```bash
-npm install
-npm run dev        # http://localhost:3000  (Inspector + Walk prototype)
-npm test           # 68 engine tests (Vitest)
-npm run typecheck  # tsc --noEmit
-npm run build      # typecheck + production bundle in dist/
-```
-
-If port 3000 is in use, run `npm run dev -- --port 3001` (or any free port).
-
-Dev-only probes (not part of the build):
-
-```bash
-npx vite-node scripts/stats.ts      # kit / template / timing statistics
-npx vite-node scripts/coverage.ts   # 143-super-chunk error and validation sweep
-npx vite-node scripts/ascii.ts      # prints the entry super-chunk as ASCII
-npx vite-node scripts/smoke.ts      # one-super-chunk smoke test
-```
 
 ## Using the engine
 
@@ -94,25 +72,3 @@ Both views read delta grid overrides (`World.overridesInSuperChunk`), so an unst
 **Walk**: first-person software raycaster built only on the public engine API. WASD / arrows move; mouse look (click the view to lock the pointer) turns with X and looks up and down with Y; arrows ← → turn and PageUp / PageDown look up and down. Shift toggles sprint. `E` uses a link socket or pocket return, `V` toggles the VHS filter. On touch screens, virtual controls appear: a left stick moves, dragging the view looks around (yaw and pitch), and RUN / USE buttons toggle sprint and interact. Without pointer lock, dragging with the mouse also looks around. The walker feeds observation memory every frame and steps the unstable zone every 2.4 s. Sound (button) plays 120 Hz hum voices for the nearest live fixtures, with buzz and flicker behaviour. HUD and panel show live engine readouts (position, facing and pitch).
 
 **Performance**: both views take super-chunk plans from background workers (`ScLoader`, `src/app/sc.worker.ts`); `World.adoptSuperChunk` puts each finished plan into the world cache. A frame never waits for a 128 m plan to be built. Missing plans draw as dark placeholders on the map and as solid dark in the walk view until they arrive. The map draws cached Uint32 tiles with integer hashes and updates observation memory only after the view settles. The walk view redraws only while something moves (a slow idle tick keeps flicker and audio alive) and uses integer hashes instead of sine hashes. Flicker is per fixture: one lamp drops out and dims only a small pool about its own footprint, so the room keeps its light and the screen never flashes as a whole. The walker caps `stepUnstable(2)` per 2.4 s step because a far map view can leave hundreds of chunks due at once.
-
-## Layout
-
-```
-data/                 config, props, errors, sites, kits/*
-src/core/             engine (no DOM dependencies)
-  plan/               template, grid, seams, mutations, super-chunk plan
-  world.ts            streaming, chunks, deltas, observation, links, graph
-src/app/              browser prototype (inspector, walk, audio, scLoader + sc.worker, styles)
-tests/                core.test.ts, errors.test.ts, world.test.ts
-docs/ARCHITECTURE.md  module map, pipeline, seeds, extension guide
-docs/backrooms-engine-plan.md  the v0.3 design plan
-scripts/              dev probes
-```
-
-## Decisions and open points
-
-- **Renderer is open.** The prototype uses Canvas 2D (pixel tiles and a 320-column software raycaster) to prove that the engine data is enough to draw a first-person view. A GPU renderer or a worker-side mesher is still a free choice.
-- **Actors are slots, not entities.** `populate_slot` reserves a human-shaped slot (position, facing, pose, hint) from the actors sub-seed; no actor logic exists.
-- **Hand-built sites.** `threshold_chamber` is built and stamped at every entry. The other six sites are registered in `data/sites.json` with `built: false`.
-- **Sparse cues** are generated and exposed as data and HUD messages; only the fixture hum is synthesized as audio.
-- **Error variants** follow the plan's list with a few added variants (for example `fuse_double_desk`, `bad_copy_merge`) to give every type a major form except `populate`.
