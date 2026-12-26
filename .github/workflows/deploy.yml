@@ -2,7 +2,9 @@ name: Deploy to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    # The freebuff branch is a temporary preview: its pushes publish to Pages for testing and
+    # the branch can be dropped from this list (and its environment branch policy removed) after merge.
+    branches: [main, freebuff/7b4535af5f219d428553a8d1]
   workflow_dispatch:
 
 permissions:
