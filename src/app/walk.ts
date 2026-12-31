@@ -2419,26 +2419,19 @@ export class WalkMode {
       }
       const zWall = zbuf[x];
       let tEnter = 0;
+      let entrySide = -1;
       let curY = 0;
       let pCeil = -1;
       let pPrep: Prepared | null = null;
       let pRid = -1;
       let guard = 0;
+      // Cast the cell the ray is in before stepping, so every cell is drawn over its own span
+      // [tEnter, tExit] and the last floor cell reaches the wall face (no haze gap at the seam).
       while (curY < ceilLimit && guard++ < 160) {
-        let tExit: number;
-        let side: number;
-        if (sideDistX < sideDistY) {
-          tExit = sideDistX;
-          sideDistX += deltaX;
-          mapX += stepX;
-          side = 0;
-        } else {
-          tExit = sideDistY;
-          sideDistY += deltaY;
-          mapY += stepY;
-          side = 1;
-        }
-        // A ray that starts exactly on a cell border takes one zero-length step; allow it.
+        const stepXAxis = sideDistX < sideDistY;
+        const tExit = stepXAxis ? sideDistX : sideDistY;
+        const side = stepXAxis ? 0 : 1;
+        // A ray that starts exactly on a cell border takes one zero-length first step; allow it.
         if (tEnter >= zWall) break;
         if (tExit < tEnter - 1e-9 || (tExit <= tEnter && tEnter > 1e-6)) break;
         const tEnd = tExit < zWall ? tExit : zWall;
@@ -2468,9 +2461,9 @@ export class WalkMode {
             const pWall = pFt ? pFt.wall : null;
             const bWallX = px + tEnter * rayX;
             const bWallY = py + tEnter * rayY;
-            const bCoord = side === 0 ? bWallY : bWallX;
-            const bnx = side === 0 ? -stepX : 0;
-            const bny = side === 1 ? -stepY : 0;
+            const bCoord = entrySide === 0 ? bWallY : bWallX;
+            const bnx = entrySide === 0 ? -stepX : 0;
+            const bny = entrySide === 1 ? -stepY : 0;
             const pBr = this.lightForRoom(pRid, pPrep);
             const pai = pRid >= 0 && pRid < pPrep.ambR.length ? pRid : 0;
             const bAmbR = AMB_BASE * pBr * pPrep.ambR[pai];
@@ -2690,8 +2683,16 @@ export class WalkMode {
         pCeil = ceilH;
         pPrep = prep;
         pRid = rid;
-        tEnter = tExit;
         if (tExit >= zWall) break;
+        if (side === 0) {
+          mapX += stepX;
+          sideDistX += deltaX;
+        } else {
+          mapY += stepY;
+          sideDistY += deltaY;
+        }
+        entrySide = side;
+        tEnter = tExit;
       }
     }
 
