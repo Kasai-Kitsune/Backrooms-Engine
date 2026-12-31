@@ -375,8 +375,6 @@ main {
 }
 
 #walkCanvas {
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
   cursor: crosshair;
   touch-action: none;
 }
