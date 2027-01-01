@@ -1,0 +1,114 @@
+{
+  "ph": {
+    "dirty_carpet": {
+      "name": "Dirty Carpet",
+      "author": "Rohit Seervi",
+      "files": {
+        "albedo": "ph/dirty_carpet_diff.jpg",
+        "normal": "ph/dirty_carpet_nor.jpg",
+        "orm": "ph/dirty_carpet_arm.jpg"
+      }
+    },
+    "concrete_wall_008": {
+      "name": "Concrete Wall 008",
+      "author": "Dario Barresi, Charlotte Baglioni",
+      "files": {
+        "albedo": "ph/concrete_wall_008_diff.jpg",
+        "normal": "ph/concrete_wall_008_nor.jpg",
+        "orm": "ph/concrete_wall_008_arm.jpg"
+      }
+    },
+    "concrete_floor_03": {
+      "name": "Concrete Floor 03",
+      "author": "Rob Tuytel, Matterfield",
+      "files": {
+        "albedo": "ph/concrete_floor_03_diff.jpg",
+        "normal": "ph/concrete_floor_03_nor.jpg",
+        "orm": "ph/concrete_floor_03_arm.jpg"
+      }
+    },
+    "linoleum_brown": {
+      "name": "Linoleum Brown",
+      "author": "Rob Tuytel",
+      "files": {
+        "albedo": "ph/linoleum_brown_diff.jpg",
+        "normal": "ph/linoleum_brown_nor.jpg",
+        "orm": "ph/linoleum_brown_arm.jpg"
+      }
+    },
+    "rounded_square_tiled_wall": {
+      "name": "Rounded Square Tiled Wall",
+      "author": "Charlotte Baglioni",
+      "files": {
+        "albedo": "ph/rounded_square_tiled_wall_diff.jpg",
+        "normal": "ph/rounded_square_tiled_wall_nor.jpg",
+        "orm": "ph/rounded_square_tiled_wall_arm.jpg"
+      }
+    },
+    "floor_tiles_08": {
+      "name": "Floor Tiles 08",
+      "author": "Rob Tuytel",
+      "files": {
+        "albedo": "ph/floor_tiles_08_diff.jpg",
+        "normal": "ph/floor_tiles_08_nor.jpg",
+        "orm": "ph/floor_tiles_08_arm.jpg"
+      }
+    }
+  },
+  "gen": {
+    "floral": {
+      "name": "Damask floral wallpaper",
+      "tile": 1.0,
+      "files": {
+        "albedo": "gen/floral_albedo.jpg",
+        "normal": "gen/floral_normal.jpg",
+        "orm": "gen/floral_orm.jpg"
+      }
+    },
+    "stripe": {
+      "name": "Grasscloth pinstripe wallpaper",
+      "tile": 0.8,
+      "files": {
+        "albedo": "gen/stripe_albedo.jpg",
+        "normal": "gen/stripe_normal.jpg",
+        "orm": "gen/stripe_orm.jpg"
+      }
+    },
+    "cinderblock": {
+      "name": "Painted cinderblock",
+      "tile": 1.6,
+      "files": {
+        "albedo": "gen/cinderblock_albedo.jpg",
+        "normal": "gen/cinderblock_normal.jpg",
+        "orm": "gen/cinderblock_orm.jpg"
+      }
+    },
+    "dropceil": {
+      "name": "Acoustic drop ceiling",
+      "tile": 1.2,
+      "files": {
+        "albedo": "gen/dropceil_albedo.jpg",
+        "normal": "gen/dropceil_normal.jpg",
+        "orm": "gen/dropceil_orm.jpg"
+      }
+    },
+    "turf": {
+      "name": "Artificial turf",
+      "tile": 1.5,
+      "files": {
+        "albedo": "gen/turf_albedo.jpg",
+        "normal": "gen/turf_normal.jpg",
+        "orm": "gen/turf_orm.jpg"
+      }
+    },
+    "micro": {
+      "name": "Neutral micro detail",
+      "tile": 0.5,
+      "files": {
+        "albedo": "gen/micro_albedo.jpg",
+        "normal": "gen/micro_normal.jpg",
+        "orm": "gen/micro_orm.jpg"
+      }
+    }
+  }
+}

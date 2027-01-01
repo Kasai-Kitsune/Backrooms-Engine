@@ -1,19 +1,16 @@
-// Walk prototype: first-person software raycaster on the 1 m grid. It consumes the same public API
-// as any game would: chunk views, cell queries, triggers, deltas and observation memory.
+// Walk prototype: first-person view on the 1 m grid, drawn with real geometry in WebGL2. It consumes
+// the same public API as any game would: chunk views, cell queries, triggers, deltas and observation
+// memory.
 //
 // Rendering notes:
 // - Super-chunks near the player come from background workers (ScLoader); the engine's World
 //   adopts them. The player's own super-chunk is loaded synchronously on spawn and pocket return.
-//   Neighbour plans are treated as solid dark until they arrive, so a frame never waits on one.
-// - Surfaces are sampled from generated albedo + roughness + normal-map textures (textures.ts)
-//   with distance mip selection; props are alpha-blended sprite textures (sprites.ts).
-// - Lighting is linear HDR: per-room bounce-tinted ambient plus real ceiling fixtures (colour
-//   temperature, inverse-square falloff, normal-mapped diffuse, roughness-driven specular,
-//   Fresnel rim), light in-scatter into lit haze, a quarter-res bloom pass, ACES filmic tone
-//   mapping, vignette and dither grain, then a light edge-directed anti-aliasing pass.
-// - Ceilings cast at each room's true height (with a riser where the ceiling steps down). Floors
-//   take baked wear decals, prop contact / directional shadows and planar reflections on glossy or
-//   wet surfaces. Wall corners are beveled, and thin props add backlit translucency.
+//   Neighbours stay closed walls until their plan arrives, so a frame never waits on one.
+// - Walls, floors, ceilings, trims, fixtures and props are triangle meshes (geometry.ts, props3d.ts)
+//   shaded by the WebGL2 deferred renderer (renderer.ts): PBR texture sets with normal/roughness
+//   maps, bounce-tinted per-room ambient, up to 24 real ceiling fixtures (Cook-Torrance, PCF shadow
+//   maps for the two key lamps), SSAO, planar reflections on glossy floors, haze in-scatter,
+//   emissive troffer lenses with bloom, ACES tone mapping and FXAA.
 // - Lamps stay steady. Only the few flickering fixtures dim, and only slowly and briefly (no
 //   strobing): the light source itself drops, so just its own pool dims.
 // - While nothing moves, the view redraws only a few times a second (flicker and audio stay alive).
@@ -21,7 +18,6 @@ import {
   World,
   floorDiv,
   kitById,
-  propsData,
   type Fixture,
   type KitId,
   type LightState,
@@ -34,9 +30,10 @@ import {
 } from '../core/index';
 import { HumAudio, type AudioVoice } from './audio';
 import { FUNCTION_SHORT } from './inspector';
+import { hexToLinear } from './materials';
+import type { NeighborCell, Prepared } from './prep';
+import { WalkRenderer, type RenderActor, type RenderLight } from './renderer';
 import type { ScLoader } from './scLoader';
-import { getSurfaceTexture, kelvinRGB, smoothstep, type FamTextures, type SurfLevel } from './textures';
-import { actorTexture, propTexture, type SpriteTex } from './sprites';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -83,69 +80,36 @@ export interface WalkCallbacks {
 
 type RGB = [number, number, number];
 
-interface Prepared {
-  pocket: boolean;
-  ox: number;
-  oy: number;
-  size: number;
-  kitId: KitId;
-  cellType: Uint8Array;
-  roomId: Int16Array;
-  fam: Int16Array;
-  ceil: Float32Array;
-  /** Material textures per family index (only the families this plan uses are built). */
-  tex: FamTextures[];
-  /** Ceiling fixtures of the plan, a per-cell overlay (0 = none, else fixture index + 1) and
-   *  their linear light tint and current lit level. */
-  fixtures: Fixture[];
-  fixIdx: Int16Array;
-  fixR: Float32Array;
-  fixG: Float32Array;
-  fixB: Float32Array;
-  fixLit: Float32Array;
-  /** Per-room bounce ambient tint (linear RGB, luminance ~1) colored by the room's surfaces. */
-  ambR: Float32Array;
-  ambG: Float32Array;
-  ambB: Float32Array;
-  /** Baked wear decals on the size x size metre grid (bilinear sampled; null when clean). */
-  wearFloor: Float32Array | null;
-  wearWet: Float32Array | null;
-  wearWall: Float32Array | null;
-  wearCeil: Float32Array | null;
-  /** Soft contact and directional prop shadows on a 2x grid (0.5 m cells). */
-  shadow: Float32Array | null;
-}
+const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
 
-interface Sprite {
-  x: number;
-  y: number;
-  zBase: number;
-  zTop: number;
-  halfW: number;
-  tex: SpriteTex;
-  em: number; // self-lit emissive strength (0 = lit by the scene)
-  bloom: number; // bloom halo weight for emissive sprites
-  tint: RGB;
-  light: number; // room brightness for non-emissive sprites
-  /** Subsurface tint for thin translucent props (plants, pale plastic); null for opaque. */
-  sss: RGB | null;
-  prep: Prepared | null;
-  rid: number;
-}
+/** Hermite step from a to b (a may be larger than b for a falling edge). */
+const smoothstep = (a: number, b: number, x: number): number => {
+  if (a === b) return x < a ? 0 : 1;
+  const t = clamp01((x - a) / (b - a));
+  return t * t * (3 - 2 * t);
+};
 
-// Active light sources for one frame (filled by collectSprites, read by the shading loops).
-interface LightCand {
-  prep: Prepared;
-  rid: number;
-  x: number;
-  y: number;
-  z: number;
-  r: number;
-  g: number;
-  b: number;
-  i: number;
-  score: number;
-}
+/** Black-body-ish colour for a fixture temperature (K), returned as linear RGB scaled to max 1. */
+const kelvinRGB = (k: number): RGB => {
+  const t = Math.max(1800, Math.min(9000, k)) / 100;
+  let r: number;
+  let g: number;
+  let b: number;
+  if (t <= 66) {
+    r = 1;
+    g = (99.4708025861 * Math.log(t) - 161.1195681661) / 255;
+    b = t <= 19 ? 0 : (138.5177312231 * Math.log(t - 10) - 305.0447927307) / 255;
+  } else {
+    r = (329.698727446 * Math.pow(t - 60, -0.1332047592)) / 255;
+    g = (288.1221695283 * Math.pow(t - 60, -0.0755148492)) / 255;
+    b = 1;
+  }
+  r = clamp01(r);
+  g = clamp01(g);
+  b = clamp01(b);
+  const m = Math.max(r, g, b, 0.001);
+  return [r / m, g / m, b / m];
+};
 
 const EYE = 1.62;
 const NOMINAL_CEIL = 2.8;
@@ -178,144 +142,14 @@ const ihash = (x: number, y: number): number => {
 // Rooms stay bright; dead or missing fixtures only take the edge off the room's ambient light.
 const LIGHT_WEIGHTS: Record<LightState, number> = { steady: 1, buzz: 0.95, flicker: 0.94, dead: 0.42 };
 
-// Linear-HDR lighting constants.
-const LIGHT_INTEN = 0.8; // peak diffuse contribution of one live fixture
-const LIGHT_K = 0.115; // inverse-square falloff constant (light radius ~2.95 m)
-const LIGHT_CUT = 15 * 15; // lights farther than this from a pixel are ignored (beyond 15 m a lamp adds under 2% light)
-const MAX_LIGHTS = 8; // closest / most in-view fixtures that become light sources
-const SPEC_LIGHTS = 2; // specular highlights are evaluated for the nearest few lights only
-const AMB_BASE = 0.255; // room ambient at brightness 1.0
+// Lighting constants shared with the WebGL renderer.
+const LIGHT_INTEN = 4.8; // fixture radiance scale for the deferred lighting pass
+const LIGHT_RADIUS = 16; // metres; a lamp's contribution fades to zero at this distance
+const MAX_LIGHTS = 24; // closest / most in-view fixtures that become light sources
+const AMB_BASE = 0.27; // room ambient at brightness 1.0
 const AMB_R = 1.0;
-const AMB_G = 0.965;
-const AMB_B = 0.9;
-const HAZE_R = 0.27; // lit volumetric haze colour (linear)
-const HAZE_G = 0.235;
-const HAZE_B = 0.155;
-const HAZE_LIN = 0.013; // haze density: extinction = HAZE_LIN * d + HAZE_QUAD * d^2
-const HAZE_QUAD = 0.00045;
-// Extinction lookup table (depth in metres) so per-pixel fog needs no Math.exp.
-const FOG_N = 512;
-const FOG_MAX = 48;
-const FOG_LUT = new Float32Array(FOG_N + 1);
-for (let i = 0; i <= FOG_N; i++) {
-  const d = (i / FOG_N) * FOG_MAX;
-  FOG_LUT[i] = Math.exp(-d * HAZE_LIN - d * d * HAZE_QUAD);
-}
-const fogTrans = (d: number): number => {
-  if (d <= 0) return 1;
-  if (d >= FOG_MAX) return FOG_LUT[FOG_N];
-  const f = (d / FOG_MAX) * FOG_N;
-  const i = f | 0;
-  return FOG_LUT[i] + (FOG_LUT[i + 1] - FOG_LUT[i]) * (f - i);
-};
-const BLOOM_STRENGTH = 0.8;
-const EXPOSURE = 1.05;
-// Fresnel rim, light in-scatter and planar reflection gains.
-const FRESNEL_F0 = 0.04; // dielectric base reflectance at normal incidence
-const RIM_GAIN = 0.5; // grazing-angle rim light added to the room ambient
-const SCAT_GAIN = 0.05; // fixture light scattered into the volumetric haze
-const SCAT_K = 0.05; // broad falloff for in-scatter (lights glow through haze far out)
-const REFL_GAIN = 0.5; // planar floor reflection strength
-const BEVEL_W = 0.055; // wall corner bevel width in metres
-
-// sRGB <-> linear lookup tables (textures and sprites are stored sRGB, shading is linear).
-const S2L = new Float32Array(256);
-for (let i = 0; i < 256; i++) {
-  const c = i / 255;
-  S2L[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-}
-const L2S_N = 4096;
-const L2S = new Float32Array(L2S_N);
-for (let i = 0; i < L2S_N; i++) {
-  const c = i / (L2S_N - 1);
-  L2S[i] = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
-}
-
-// Per-pixel scratch buffers (single-threaded renderer).
-const S = new Float32Array(8); // sampled texture: r, g, b, rough, nx, ny
-const L = new Float32Array(12); // shaded light: diffuse rgb, specular rgb, in-scatter rgb, fresnel
-const AA_T = new Float32Array(3); // anti-aliasing tap scratch
-
-/** Bilinear sample of the packed sRGB frame at pixel-centre coordinates (0..W-1, 0..H-1). */
-const samplePacked = (src: Uint32Array, W: number, H: number, fx: number, fy: number, out: Float32Array): void => {
-  let x = fx;
-  let y = fy;
-  if (x < 0) x = 0;
-  else if (x > W - 1.001) x = W - 1.001;
-  if (y < 0) y = 0;
-  else if (y > H - 1.001) y = H - 1.001;
-  const x0 = x | 0;
-  const y0 = y | 0;
-  const tx = x - x0;
-  const ty = y - y0;
-  const i00 = y0 * W + x0;
-  const c00 = src[i00];
-  const c10 = src[i00 + 1];
-  const c01 = src[i00 + W];
-  const c11 = src[i00 + W + 1];
-  const w00 = (1 - tx) * (1 - ty);
-  const w10 = tx * (1 - ty);
-  const w01 = (1 - tx) * ty;
-  const w11 = tx * ty;
-  out[0] = (c00 & 255) * w00 + (c10 & 255) * w10 + (c01 & 255) * w01 + (c11 & 255) * w11;
-  out[1] = ((c00 >>> 8) & 255) * w00 + ((c10 >>> 8) & 255) * w10 + ((c01 >>> 8) & 255) * w01 + ((c11 >>> 8) & 255) * w11;
-  out[2] = ((c00 >>> 16) & 255) * w00 + ((c10 >>> 16) & 255) * w10 + ((c01 >>> 16) & 255) * w01 + ((c11 >>> 16) & 255) * w11;
-};
-
-/** Bilinear sample of a baked decal grid (values at cell centres; zero outside the grid). */
-const sampleGrid = (g: Float32Array, n: number, fx: number, fy: number): number => {
-  if (fx < -0.5 || fy < -0.5 || fx > n + 0.5 || fy > n + 0.5) return 0;
-  let x = fx - 0.5;
-  let y = fy - 0.5;
-  if (x < 0) x = 0;
-  else if (x > n - 1.001) x = n - 1.001;
-  if (y < 0) y = 0;
-  else if (y > n - 1.001) y = n - 1.001;
-  const x0 = x | 0;
-  const y0 = y | 0;
-  const tx = x - x0;
-  const ty = y - y0;
-  const i = y0 * n + x0;
-  const a = g[i] + (g[i + 1] - g[i]) * tx;
-  const b = g[i + n] + (g[i + n + 1] - g[i + n]) * tx;
-  return a + (b - a) * ty;
-};
-
-/** Bilinear sample of one mip level. fu, fv are in texture repeats (wrapped automatically). */
-const sampleLevel = (lv: SurfLevel, fu: number, fv: number, out: Float32Array): void => {
-  const n = lv.n;
-  const invN = 1 / n;
-  let x = fu * n - 0.5;
-  let y = fv * n - 0.5;
-  x -= Math.floor(x * invN) * n;
-  y -= Math.floor(y * invN) * n;
-  const x0 = x | 0;
-  const y0 = y | 0;
-  const tx = x - x0;
-  const ty = y - y0;
-  const x1 = x0 + 1 === n ? 0 : x0 + 1;
-  const y1 = y0 + 1 === n ? 0 : y0 + 1;
-  const w00 = (1 - tx) * (1 - ty);
-  const w10 = tx * (1 - ty);
-  const w01 = (1 - tx) * ty;
-  const w11 = tx * ty;
-  const i00 = y0 * n + x0;
-  const i10 = y0 * n + x1;
-  const i01 = y1 * n + x0;
-  const i11 = y1 * n + x1;
-  const R = lv.r;
-  const G = lv.g;
-  const B = lv.b;
-  const RO = lv.rough;
-  const NX = lv.nx;
-  const NY = lv.ny;
-  out[0] = (R[i00] * w00 + R[i10] * w10 + R[i01] * w01 + R[i11] * w11) * (1 / 255);
-  out[1] = (G[i00] * w00 + G[i10] * w10 + G[i01] * w01 + G[i11] * w11) * (1 / 255);
-  out[2] = (B[i00] * w00 + B[i10] * w10 + B[i01] * w01 + B[i11] * w11) * (1 / 255);
-  out[3] = (RO[i00] * w00 + RO[i10] * w10 + RO[i01] * w01 + RO[i11] * w11) * (1 / 255);
-  out[4] = (NX[i00] * w00 + NX[i10] * w10 + NX[i01] * w01 + NX[i11] * w11) * (1 / 127);
-  out[5] = (NY[i00] * w00 + NY[i10] * w10 + NY[i01] * w01 + NY[i11] * w11) * (1 / 127);
-};
+const AMB_G = 0.94;
+const AMB_B = 0.84;
 
 /** Numeric key for a delta grid override cell (supports negative world coordinates). */
 const OV_STRIDE = 1 << 22;
@@ -333,22 +167,11 @@ const CUE_TEXT: Record<string, string> = {
 
 export class WalkMode {
   private world: World;
-  private ctx: CanvasRenderingContext2D;
-  private W = 320;
-  private H = 180;
-  private img: ImageData | null = null;
-  private buf: Uint32Array = new Uint32Array(0);
-  private zbuf: Float32Array = new Float32Array(0);
-  /** Linear HDR framebuffer (3 floats per pixel) and quarter-res bloom buffers. */
-  private lin: Float32Array = new Float32Array(0);
-  private bloomW = 0;
-  private bloomH = 0;
-  private bloomA: Float32Array = new Float32Array(0);
-  private bloomB: Float32Array = new Float32Array(0);
-  /** Pre-AA packed sRGB frame and its luma grid. */
-  private aaBuf: Uint32Array = new Uint32Array(0);
-  private lumaBuf: Float32Array = new Float32Array(0);
-  private frameNo = 0;
+  /** WebGL2 geometry renderer; created asynchronously once the texture library is ready. */
+  private renderer: WalkRenderer | null = null;
+  private rendererReady: Promise<void> = Promise.resolve();
+  private cw = 0;
+  private ch = 0;
 
   private space: { kind: 'world' } | { kind: 'pocket'; pocket: Pocket } = { kind: 'world' };
   private px = 64.5;
@@ -377,7 +200,7 @@ export class WalkMode {
   vhs = false;
 
   // Super-chunks near the player. Plans arrive from background workers (ScLoader); the 3x3 grid
-  // around the player's super-chunk is prepared for the raycaster.
+  // around the player's super-chunk is prepared for the geometry renderer.
   private loader: ScLoader | null = null;
   private preps = new Map<string, Prepared>();
   private prepCache = new WeakMap<SuperChunk, Prepared>();
@@ -392,19 +215,9 @@ export class WalkMode {
 
   private overrides = new Map<number, { type: number; roomId: number }>();
   private overrideVer = -1;
+  private overrideSig = 0;
   /** Per-room base brightness for the current super-chunk, indexed by room id. */
   private bright = new Float32Array(0);
-  /** Active light sources for the current frame. */
-  private lightCount = 0;
-  private lPrep: Array<Prepared | null> = new Array(MAX_LIGHTS).fill(null);
-  private lRid = new Int16Array(MAX_LIGHTS);
-  private lX = new Float32Array(MAX_LIGHTS);
-  private lY = new Float32Array(MAX_LIGHTS);
-  private lZ = new Float32Array(MAX_LIGHTS);
-  private lCr = new Float32Array(MAX_LIGHTS);
-  private lCg = new Float32Array(MAX_LIGHTS);
-  private lCb = new Float32Array(MAX_LIGHTS);
-  private lI = new Float32Array(MAX_LIGHTS);
   /** Smoothed lit level of flickering fixtures (0..1), so dim episodes ease in and out. */
   private flicker = new Map<number, number>();
 
@@ -439,10 +252,17 @@ export class WalkMode {
     private worldIn: World,
     private cb: WalkCallbacks,
   ) {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('2D canvas not available');
-    this.ctx = ctx;
     this.world = worldIn;
+    this.rendererReady = WalkRenderer.create(canvas)
+      .then((r) => {
+        this.renderer = r;
+        if (this.canvas.width >= 2) r.resize(this.canvas.width, this.canvas.height);
+        this.dirty = true;
+      })
+      .catch((err) => {
+        console.error('walk: WebGL2 renderer unavailable', err);
+        this.toast('WebGL2 is not available in this browser.');
+      });
     this.touchStick = document.getElementById('touchStick');
     this.touchKnob = document.getElementById('touchKnob');
     this.touchUse = document.getElementById('touchUse') as HTMLButtonElement | null;
@@ -458,9 +278,9 @@ export class WalkMode {
       roomId: new Int16Array([-1]),
       fam: new Int16Array(1),
       ceil: new Float32Array([NOMINAL_CEIL]),
-      tex: [],
       fixtures: [],
-      fixIdx: new Int16Array(1),
+      props: [],
+      wears: [],
       fixR: new Float32Array(0),
       fixG: new Float32Array(0),
       fixB: new Float32Array(0),
@@ -472,7 +292,7 @@ export class WalkMode {
       wearWet: null,
       wearWall: null,
       wearCeil: null,
-      shadow: null,
+      geoVersion: 0,
     };
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(wrap);
@@ -484,6 +304,11 @@ export class WalkMode {
 
   setWorld(world: World): void {
     this.world = world;
+    for (const p of this.preps.values()) this.renderer?.disposePrep(p);
+    if (this.pocketPrep) {
+      this.renderer?.disposePrep(this.pocketPrep);
+      this.pocketPrep = null;
+    }
     this.prepCache = new WeakMap();
     this.preps.clear();
     this.gridSx = NaN;
@@ -582,6 +407,9 @@ export class WalkMode {
     this.stop();
     this.ro.disconnect();
     this.audio.dispose();
+    for (const p of this.preps.values()) this.renderer?.disposePrep(p);
+    this.renderer?.dispose();
+    this.renderer = null;
   }
 
   async toggleSound(): Promise<boolean> {
@@ -685,24 +513,21 @@ export class WalkMode {
   private resize(): void {
     const rect = this.wrap.getBoundingClientRect();
     if (rect.width < 8 || rect.height < 8) return;
-    // Scale the internal resolution with the view (chunky on phones, sharper on desktop).
-    const W = Math.max(300, Math.min(400, Math.round(rect.width * 0.52)));
-    const H = Math.max(140, Math.min(380, Math.round((W * rect.height) / rect.width)));
-    if (W === this.W && H === this.H && this.img) return;
-    this.W = W;
-    this.H = H;
+    // Render at device resolution up to a sane cap; the deferred pipeline handles the rest.
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    let W = Math.max(320, Math.round(rect.width * dpr));
+    let H = Math.max(180, Math.round((W * rect.height) / rect.width));
+    const cap = 1440;
+    if (W > cap) {
+      H = Math.max(180, Math.round((H * cap) / W));
+      W = cap;
+    }
+    if (this.cw === W && this.ch === H) return;
+    this.cw = W;
+    this.ch = H;
     this.canvas.width = W;
     this.canvas.height = H;
-    this.img = this.ctx.createImageData(W, H);
-    this.buf = new Uint32Array(this.img.data.buffer);
-    this.zbuf = new Float32Array(W);
-    this.lin = new Float32Array(W * H * 3);
-    this.bloomW = Math.ceil(W / 4);
-    this.bloomH = Math.ceil(H / 4);
-    this.bloomA = new Float32Array(this.bloomW * this.bloomH * 3);
-    this.bloomB = new Float32Array(this.bloomW * this.bloomH * 3);
-    this.aaBuf = new Uint32Array(W * H);
-    this.lumaBuf = new Float32Array(W * H);
+    this.renderer?.resize(W, H);
     this.dirty = true;
   }
 
@@ -1042,7 +867,6 @@ export class WalkMode {
     const ceil = new Float32Array(maxRoom + 1);
     ceil.fill(NOMINAL_CEIL);
     const { lower, upper, blend } = plan.materialFamily;
-    const used = new Set<number>([0]);
     for (const r of plan.rooms) {
       let f = r.materialOverride;
       if (f === undefined) {
@@ -1051,34 +875,15 @@ export class WalkMode {
       f = Math.max(0, Math.min(4, f));
       fam[r.id] = f;
       ceil[r.id] = r.ceiling;
-      used.add(f);
     }
-    // Build textures only for the material families this plan actually uses.
-    const tex: FamTextures[] = new Array(kit.families.length);
-    for (const f of used) {
-      const fd = kit.families[f];
-      if (!fd) continue;
-      tex[f] = {
-        wall: getSurfaceTexture(fd.wall, 'wall'),
-        floor: getSurfaceTexture(fd.floor, 'floor'),
-        ceil: getSurfaceTexture(fd.ceiling, 'ceil'),
-      };
-    }
-    // Fixture overlay: which ceiling cell holds which troffer, and each troffer's light tint.
+    // Each troffer's light tint.
     const nFix = fixtures.length;
-    const fixIdx = new Int16Array(size * size);
     const fixR = new Float32Array(nFix);
     const fixG = new Float32Array(nFix);
     const fixB = new Float32Array(nFix);
     const fixLit = new Float32Array(nFix).fill(1);
     for (let i = 0; i < nFix; i++) {
       const f = fixtures[i];
-      for (let dy = 0; dy < 2; dy++) {
-        const lx = f.x;
-        const ly = f.y + dy;
-        if (lx < 0 || ly < 0 || lx >= size || ly >= size) continue;
-        fixIdx[ly * size + lx] = i + 1;
-      }
       const c = kelvinRGB(f.colorTemp);
       // Keep lamp colour variation without an orange cast: half-strength tint around white.
       fixR[i] = 0.55 + 0.45 * c[0];
@@ -1090,32 +895,29 @@ export class WalkMode {
     const ambR = new Float32Array(maxRoom + 1);
     const ambG = new Float32Array(maxRoom + 1);
     const ambB = new Float32Array(maxRoom + 1);
-    ambR.fill(1);
-    ambG.fill(1);
-    ambB.fill(1);
+    ambR.fill(AMB_BASE);
+    ambG.fill(AMB_BASE * AMB_G);
+    ambB.fill(AMB_BASE * AMB_B);
     for (const r of plan.rooms) {
-      const ft = tex[fam[r.id]];
-      if (!ft) continue;
-      let rl = 0;
-      let gl = 0;
-      let bl = 0;
-      const add = (avg: RGB, w: number): void => {
-        rl += S2L[avg[0] & 255] * w;
-        gl += S2L[avg[1] & 255] * w;
-        bl += S2L[avg[2] & 255] * w;
-      };
-      add(ft.wall.avg, 0.42);
-      add(ft.floor.avg, 0.36);
-      add(ft.ceil.avg, 0.22);
+      const fd = kit.families[fam[r.id]];
+      if (!fd) continue;
+      const wl = hexToLinear(fd.wall.color);
+      const fl = hexToLinear(fd.floor.color);
+      const cl = hexToLinear(fd.ceiling.color);
+      const rl = wl[0] * 0.42 + fl[0] * 0.36 + cl[0] * 0.22;
+      const gl = wl[1] * 0.42 + fl[1] * 0.36 + cl[1] * 0.22;
+      const bl = wl[2] * 0.42 + fl[2] * 0.36 + cl[2] * 0.22;
       const lum = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
       if (lum > 1e-4) {
         // Normalise to unit luminance, then mix halfway back to the warm fluorescent tint.
         const nr = (rl / lum) * 0.55 + AMB_R * 0.45;
         const ng = (gl / lum) * 0.55 + AMB_G * 0.45;
         const nb = (bl / lum) * 0.55 + AMB_B * 0.45;
-        ambR[r.id] = nr;
-        ambG[r.id] = ng;
-        ambB[r.id] = nb;
+        const lm = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
+        const k = AMB_BASE / Math.max(lm, 1e-4);
+        ambR[r.id] = nr * k;
+        ambG[r.id] = ng * k;
+        ambB[r.id] = nb * k;
       }
     }
 
@@ -1175,74 +977,7 @@ export class WalkMode {
       }
     }
 
-    // Soft contact + directional prop shadows baked on a 2x grid (0.5 m cells).
-    let shadow: Float32Array | null = null;
-    const floorProps = props.filter((p) => p.place === 'floor' && p.defId !== 'stairs');
-    if (floorProps.length) {
-      const SN = N * 2;
-      shadow = new Float32Array(SN * SN);
-      const fixByRoom = new Map<number, Fixture[]>();
-      for (const f of fixtures) {
-        if (f.state === 'dead' || f.roomId < 0) continue;
-        let list = fixByRoom.get(f.roomId);
-        if (!list) {
-          list = [];
-          fixByRoom.set(f.roomId, list);
-        }
-        list.push(f);
-      }
-      const ellipse = (cx: number, cy: number, rx: number, ry: number, strength: number): void => {
-        const x0 = Math.max(0, Math.floor(cx - rx * 1.15));
-        const x1 = Math.min(SN - 1, Math.ceil(cx + rx * 1.15));
-        const y0 = Math.max(0, Math.floor(cy - ry * 1.15));
-        const y1 = Math.min(SN - 1, Math.ceil(cy + ry * 1.15));
-        for (let y = y0; y <= y1; y++) {
-          for (let x = x0; x <= x1; x++) {
-            const dx = (x + 0.5 - cx) / rx;
-            const dy = (y + 0.5 - cy) / ry;
-            const d = Math.sqrt(dx * dx + dy * dy);
-            if (d >= 1.15) continue;
-            const v = smoothstep(1.15, 0.22, d) * strength;
-            const i = y * SN + x;
-            if (v > shadow![i]) shadow![i] = v;
-          }
-        }
-      };
-      for (const p of floorProps) {
-        const def = propsData.catalog[p.defId];
-        const h = def?.height ?? 1;
-        const px = p.x + p.w / 2;
-        const py = p.y + p.h / 2;
-        const halfW = Math.max(0.3, Math.max(p.w, p.h) * 0.42);
-        let dirX = 0;
-        let dirY = 0;
-        const list = fixByRoom.get(p.roomId);
-        if (list && list.length) {
-          let best = -1;
-          let bd = 1e9;
-          for (const f of list) {
-            const ddx = px - (f.x + 0.5);
-            const ddy = py - (f.y + 1.0);
-            const d2 = ddx * ddx + ddy * ddy;
-            if (d2 < bd) {
-              bd = d2;
-              best = Math.hypot(ddx, ddy) || 1;
-              dirX = ddx / best;
-              dirY = ddy / best;
-            }
-          }
-        }
-        // Soft key-light shadow thrown away from the nearest live fixture, lengthened by height.
-        const off = 0.22 * h;
-        const ex = (halfW + 0.34 + Math.abs(dirX) * h * 0.22) * 2;
-        const ey = (halfW + 0.34 + Math.abs(dirY) * h * 0.22) * 2;
-        ellipse((px + dirX * off) * 2, (py + dirY * off) * 2, ex, ey, 0.5 + Math.min(0.24, h * 0.06));
-        // Tight contact occlusion right under the footprint.
-        ellipse(px * 2, py * 2, halfW * 1.75, halfW * 1.75, 0.62);
-      }
-    }
-
-    return {
+    const prep: Prepared = {
       pocket,
       ox,
       oy,
@@ -1252,13 +987,9 @@ export class WalkMode {
       roomId: plan.roomId,
       fam,
       ceil,
-      tex,
       fixtures,
-      fixIdx,
-      fixR,
-      fixG,
-      fixB,
-      fixLit,
+      props,
+      wears,
       ambR,
       ambG,
       ambB,
@@ -1266,8 +997,17 @@ export class WalkMode {
       wearWet,
       wearWall,
       wearCeil,
-      shadow,
+      fixR,
+      fixG,
+      fixB,
+      fixLit,
+      geoVersion: 0,
     };
+    if (!pocket) {
+      prep.overrideAt = (lx: number, ly: number) => this.overrides.get(ovKey(ox + lx, oy + ly)) ?? null;
+      prep.neighborAt = (gx: number, gy: number) => this.neighborCell(gx, gy, prep);
+    }
+    return prep;
   }
 
   private getPrep(sc: SuperChunk): Prepared {
@@ -1299,13 +1039,9 @@ export class WalkMode {
     const key = this.scKey(sc.sx, sc.sy);
     this.preps.delete(key);
     this.preps.set(key, prep);
-    while (this.preps.size > 24) {
-      const first = this.preps.keys().next().value;
-      if (first === undefined) break;
-      this.preps.delete(first);
-    }
+    this.trimPreps();
     this.refreshOverrides();
-    this.prepGrid[(dy + 1) * 3 + (dx + 1)] = prep;
+    this.setGridSlot((dy + 1) * 3 + (dx + 1), prep);
     if (dx === 0 && dy === 0) this.setCurrentSc(sc, prep);
     this.dirty = true;
   }
@@ -1391,14 +1127,10 @@ export class WalkMode {
             this.preps.set(key, prep);
           }
         }
-        this.prepGrid[(dy + 1) * 3 + (dx + 1)] = prep;
+        this.setGridSlot((dy + 1) * 3 + (dx + 1), prep);
       }
     }
-    while (this.preps.size > 24) {
-      const first = this.preps.keys().next().value;
-      if (first === undefined) break;
-      this.preps.delete(first);
-    }
+    this.trimPreps();
     this.issueWanted();
     const curPrep = this.prepGrid[4];
     const curSc = this.world.peekSuperChunk(sx, sy) ?? this.loader?.peek(sx, sy) ?? null;
@@ -1425,6 +1157,59 @@ export class WalkMode {
         }
       }
     }
+    let sig = this.overrides.size * 97;
+    for (const [k, v] of this.overrides) {
+      sig = (Math.imul(sig, 31) + Math.imul(k | 0, 7) + v.type * 3 + v.roomId) | 0;
+    }
+    if (sig !== this.overrideSig) {
+      this.overrideSig = sig;
+      for (const p of this.prepGrid) if (p) p.geoVersion++;
+    }
+  }
+
+  /** Put a prepared plan in a 3x3 grid slot; border walls change, so touch up GPU versions. */
+  private setGridSlot(idx: number, prep: Prepared | null): void {
+    if (this.prepGrid[idx] === prep) return;
+    this.prepGrid[idx] = prep;
+    const ix = idx % 3;
+    const iy = Math.floor(idx / 3);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = ix + dx;
+        const ny = iy + dy;
+        if (nx < 0 || nx > 2 || ny < 0 || ny > 2) continue;
+        const p = this.prepGrid[ny * 3 + nx];
+        if (p) p.geoVersion++;
+      }
+    }
+  }
+
+  /** Keep the prepared-plan cache bounded; never drop a plan that is still in the 3x3 grid. */
+  private trimPreps(): void {
+    if (this.preps.size <= 24) return;
+    const inGrid = new Set<Prepared>();
+    for (const p of this.prepGrid) if (p) inGrid.add(p);
+    if (this.pocketPrep) inGrid.add(this.pocketPrep);
+    for (const [key, prep] of this.preps) {
+      if (this.preps.size <= 24) break;
+      if (inGrid.has(prep)) continue;
+      this.renderer?.disposePrep(prep);
+      this.preps.delete(key);
+    }
+  }
+
+  /** Open floor cell in a neighbouring prepared plan (for continuous walls across borders). */
+  private neighborCell(gx: number, gy: number, self: Prepared | null): NeighborCell | null {
+    const p = this.prepForCell(gx, gy);
+    if (p === this.voidPrep || p === self || p === this.pocketPrep) return null;
+    const li = (gy - p.oy) * p.size + (gx - p.ox);
+    if (li < 0 || li >= p.cellType.length) return null;
+    const ov = this.overrides.get(ovKey(gx, gy));
+    const type = ov ? ov.type : p.cellType[li];
+    if (type !== 0) return null;
+    const rid = ov ? ov.roomId : p.roomId[li];
+    if (rid < 0 || rid >= p.fam.length) return { type: 0, rid: -1, fam: 0, ceil: NOMINAL_CEIL };
+    return { type: 0, rid, fam: p.fam[rid] ?? 0, ceil: p.ceil[rid] ?? NOMINAL_CEIL };
   }
 
   private computeBrightness(rooms: Room[], fixtures: Array<{ roomId: number; state: LightState }>): void {
@@ -1518,6 +1303,7 @@ export class WalkMode {
     this.space = { kind: 'pocket', pocket: p };
     this.overrides.clear();
     this.loader?.clearWanted('walk');
+    if (this.pocketPrep) this.renderer?.disposePrep(this.pocketPrep);
     this.pocketPrep = this.buildPocketPrep(p);
     this.currentPrep = this.pocketPrep;
     this.computeBrightness(p.rooms, p.fixtures);
@@ -1647,7 +1433,7 @@ export class WalkMode {
     if (this.dirty || this.lastRenderT < 0 || this.time - this.lastRenderT >= 0.12) {
       this.dirty = false;
       this.lastRenderT = this.time;
-      this.render();
+      this.render(dt);
     }
     this.raf = requestAnimationFrame(this.loop);
   };
@@ -1748,7 +1534,7 @@ export class WalkMode {
     }
   }
 
-  /* ---------------- sprite gathering & lighting ---------------- */
+  /* ---------------- frame gathering ---------------- */
 
   private lightForRoom(roomId: number, prep: Prepared): number {
     if (prep !== this.currentPrep) return 0.95;
@@ -1763,193 +1549,120 @@ export class WalkMode {
     return h < 0.085 ? 0.16 : 1;
   }
 
-  private collectSprites(dt: number): { sprites: Sprite[]; voices: AudioVoice[] } {
-    const sprites: Sprite[] = [];
+  /**
+   * Update fixture lit levels (lenses), collect lights, actors and audio voices for one frame.
+   * Geometry is already on the GPU, so this stays cheap.
+   */
+  private collectFrame(dt: number): { lights: RenderLight[]; actors: RenderActor[]; voices: AudioVoice[] } {
     const voices: AudioVoice[] = [];
+    const actors: RenderActor[] = [];
+    const lights: RenderLight[] = [];
     const audioOn = this.audio.enabled;
     const px = this.px;
     const py = this.py;
     const maxD2 = MAX_DIST * MAX_DIST;
+    const camDirX = Math.cos(this.angle);
+    const camDirY = Math.sin(this.angle);
     const near = (x: number, y: number): boolean => {
       const dx = x - px;
       const dy = y - py;
       return dx * dx + dy * dy < maxD2;
     };
-    const camDirX = Math.cos(this.angle);
-    const camDirY = Math.sin(this.angle);
-
     let scErrorsNear = 0;
     let linksNear = 0;
     let live = 0;
     let dead = 0;
-    const cands: LightCand[] = [];
+    const cands: Array<{ l: RenderLight; score: number }> = [];
 
-    const addFixture = (prep: Prepared, ox: number, oy: number, f: Fixture): void => {
-      const x = ox + f.x + 0.5;
-      const y = oy + f.y + 1.0;
-      const ddx = x - px;
-      const ddy = y - py;
-      const d2 = ddx * ddx + ddy * ddy;
-      if (d2 > maxD2) return;
-      if (audioOn) voices.push({ x, y, state: f.state, phase: f.phase });
-      const idx = prep.fixIdx[f.y * prep.size + f.x] - 1;
-      const ceil = prep.ceil[f.roomId] || NOMINAL_CEIL;
-      const light = this.lightForRoom(f.roomId, prep);
-      if (f.state === 'dead') {
-        dead++;
-        if (idx >= 0) prep.fixLit[idx] = 0;
-        return;
+    const scanPrep = (prep: Prepared): void => {
+      const ox = prep.ox;
+      const oy = prep.oy;
+      const fx = prep.fixtures;
+      for (let i = 0; i < fx.length; i++) {
+        const f = fx[i];
+        const wx = ox + f.x + 0.5;
+        const wz = oy + f.y + 1.0;
+        const ddx = wx - px;
+        const ddz = wz - py;
+        const d2 = ddx * ddx + ddz * ddz;
+        if (d2 > maxD2) {
+          prep.fixLit[i] = f.state === 'dead' ? 0 : 1;
+          continue;
+        }
+        if (audioOn) voices.push({ x: wx, y: wz, state: f.state, phase: f.phase });
+        if (f.state === 'dead') {
+          dead++;
+          prep.fixLit[i] = 0;
+          continue;
+        }
+        live++;
+        let lit = 1;
+        if (f.state === 'flicker') {
+          const key = ((ox + f.x) & 1023) * 4096 + ((oy + f.y) & 1023) * 4 + (f.roomId & 3);
+          const target = this.flickerTarget(prep, f);
+          let cur = this.flicker.get(key);
+          if (cur === undefined) cur = target;
+          cur += (target - cur) * Math.min(1, dt * 12);
+          if (Math.abs(target - cur) < 0.004) cur = target;
+          this.flicker.set(key, cur);
+          lit = cur;
+        }
+        prep.fixLit[i] = lit;
+        if (d2 > 30 * 30) continue;
+        const light = this.lightForRoom(f.roomId, prep);
+        const dist = Math.sqrt(d2);
+        // Prefer lights ahead of the camera so the room in view keeps its lamps.
+        const facing = (ddx * camDirX + ddz * camDirY) / Math.max(0.5, dist);
+        const score = dist * (facing > -0.15 ? 1 : 2.4);
+        const ceil = prep.ceil[f.roomId] || NOMINAL_CEIL;
+        cands.push({
+          l: {
+            x: wx,
+            y: ceil - 0.42,
+            z: wz,
+            r: prep.fixR[i],
+            g: prep.fixG[i],
+            b: prep.fixB[i],
+            intensity: LIGHT_INTEN * lit * (0.86 + 0.14 * light),
+            radius: LIGHT_RADIUS,
+          },
+          score,
+        });
       }
-      live++;
-      let lit = 1;
-      if (f.state === 'flicker') {
-        const key = ((prep.ox + f.x) & 1023) * 4096 + ((prep.oy + f.y) & 1023) * 4 + (f.roomId & 3);
-        const target = this.flickerTarget(prep, f);
-        let cur = this.flicker.get(key);
-        if (cur === undefined) cur = target;
-        cur += (target - cur) * Math.min(1, dt * 12);
-        if (Math.abs(target - cur) < 0.004) cur = target;
-        this.flicker.set(key, cur);
-        lit = cur;
-      }
-      if (idx >= 0) prep.fixLit[idx] = lit;
-      if (d2 > 30 * 30) return;
-      const fr = idx >= 0 ? prep.fixR[idx] : 1;
-      const fg = idx >= 0 ? prep.fixG[idx] : 1;
-      const fb = idx >= 0 ? prep.fixB[idx] : 1;
-      const dist = Math.sqrt(d2);
-      // Prefer lights ahead of the camera so the room in view keeps its lamps.
-      const facing = (ddx * camDirX + ddy * camDirY) / Math.max(0.5, dist);
-      const score = dist * (facing > -0.15 ? 1 : 2.4);
-      cands.push({
-        prep,
-        rid: f.roomId,
-        x,
-        y,
-        z: ceil - 0.42,
-        r: fr,
-        g: fg,
-        b: fb,
-        i: LIGHT_INTEN * lit * (0.86 + 0.14 * light),
-        score,
-      });
-    };
-
-    const addProp = (
-      prep: Prepared,
-      ox: number,
-      oy: number,
-      p: { defId: string; x: number; y: number; w: number; h: number; place: 'floor' | 'wall'; z?: number; tag: string; roomId: number },
-    ): void => {
-      const def = propsData.catalog[p.defId];
-      const x = ox + p.x + p.w / 2;
-      const y = oy + p.y + p.h / 2;
-      if (!near(x, y)) return;
-      const light = this.lightForRoom(p.roomId, prep);
-      let zBase: number;
-      let zTop: number;
-      let halfW: number;
-      if (p.place === 'wall') {
-        const c = p.z ?? def?.z ?? 1.8;
-        const hh = def?.height ?? 0.45;
-        zBase = c - hh / 2;
-        zTop = c + hh / 2;
-        halfW = 0.45;
-      } else {
-        zBase = 0;
-        zTop = def?.height ?? 1;
-        halfW = Math.max(0.28, Math.max(p.w, p.h) * 0.4);
-      }
-      const tex = propTexture(p.defId, halfW * 2, zTop - zBase);
-      let em = 0;
-      let bloom = 0;
-      let tint: RGB = [1, 1, 1];
-      if (p.defId === 'exit_sign') {
-        em = 2.2;
-        bloom = 1.0;
-        tint = [0.36, 1.0, 0.56];
-      } else if (p.defId === 'lcd_monitor') {
-        em = 1.7;
-        bloom = 0.8;
-        tint = [0.72, 0.9, 1.0];
-      } else if (p.defId === 'led_work_light') {
-        em = 2.1;
-        bloom = 0.9;
-        tint = [1.0, 0.98, 0.9];
-      } else if (p.tag === 'anachronism') {
-        em = 1.5;
-        bloom = 0.5;
-        tint = [0.75, 0.95, 1.0];
-      } else if (p.tag !== 'normal') {
-        // Error props are tinted so the error layer reads at a glance.
-        tint = [1.2, 0.74, 0.94];
-      }
-      // Thin translucent props scatter light through their leaves / plastic / bottle.
-      let sss: RGB | null = null;
-      if (p.defId === 'potted_plant' || p.defId === 'planter_box') sss = [0.42, 0.78, 0.3];
-      else if (p.defId === 'pool_chair' || p.defId === 'lounge_chair') sss = [0.95, 0.88, 0.74];
-      else if (p.defId === 'water_cooler') sss = [0.72, 0.9, 1.0];
-      sprites.push({ x, y, zBase, zTop, halfW, tex, em, bloom, tint, light, sss, prep, rid: p.roomId });
     };
 
     if (this.space.kind === 'world') {
-      const pcx = floorDiv(Math.floor(px), 32);
-      const pcy = floorDiv(Math.floor(py), 32);
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const cx = pcx + dx;
-          const cy = pcy + dy;
-          // The 3x3 prepared grid is authoritative: it holds the plans this frame renders.
-          const ix = (cx >> 2) - this.gridSx + 1;
-          const iy = (cy >> 2) - this.gridSy + 1;
-          if (ix < 0 || ix > 2 || iy < 0 || iy > 2) continue;
-          const prep = this.prepGrid[iy * 3 + ix];
-          if (!prep) continue;
-          let view;
-          try {
-            view = this.world.getChunk(cx, cy);
-          } catch {
-            continue;
-          }
-          const ox = view.sx * 128;
-          const oy = view.sy * 128;
-          for (const f of view.fixtures) addFixture(prep, ox, oy, f);
-          for (const p of view.props) addProp(prep, ox, oy, p);
-          linksNear += view.links.length;
-        }
-      }
+      for (const prep of this.prepGrid) if (prep) scanPrep(prep);
       const sc = this.currentSC;
       if (sc) {
         for (const e of sc.errors) {
           const ex = sc.sx * 128 + e.lx + 0.5;
-          const ey = sc.sy * 128 + e.ly + 0.5;
-          if (near(ex, ey)) scErrorsNear++;
+          const ez = sc.sy * 128 + e.ly + 0.5;
+          if (near(ex, ez)) scErrorsNear++;
         }
         const seenLinks = new Set<string>();
         for (const l of sc.links) {
           const end = l.a.space === 'world' ? l.a : l.b;
           if (!end.trigger.length) continue;
           const cx = sc.sx * 128 + (end.trigger[0] % 128) + 0.5;
-          const cy = sc.sy * 128 + Math.floor(end.trigger[0] / 128) + 0.5;
-          if (near(cx, cy) && !seenLinks.has(l.id)) {
+          const cz = sc.sy * 128 + Math.floor(end.trigger[0] / 128) + 0.5;
+          if (near(cx, cz) && !seenLinks.has(l.id)) {
             seenLinks.add(l.id);
             linksNear++;
           }
         }
+        // Facing: 0 north (-Z), 1 east (+X), 2 south (+Z), 3 west (-X) in grid coordinates.
+        const FACING_YAW = [Math.PI, 0, -Math.PI / 2, Math.PI / 2];
         for (const a of sc.actorSlots) {
           const ax = sc.sx * 128 + a.x + 0.5;
-          const ay = sc.sy * 128 + a.y + 0.5;
-          if (near(ax, ay)) {
-            sprites.push({ x: ax, y: ay, zBase: 0, zTop: 1.74, halfW: 0.27, tex: actorTexture(), em: 0, bloom: 0, tint: [1, 1, 1], light: 0.55, sss: null, prep: null, rid: -1 });
-          }
+          const az = sc.sy * 128 + a.y + 0.5;
+          if (near(ax, az)) actors.push({ x: ax, z: az, yaw: FACING_YAW[a.facing & 3] });
         }
       }
     } else {
       const p = this.space.pocket;
       if (p) {
-        const prep = this.pocketPrep!;
-        for (const f of p.fixtures) addFixture(prep, 0, 0, f);
-        for (const pr of p.props) addProp(prep, 0, 0, pr);
+        if (this.pocketPrep) scanPrep(this.pocketPrep);
         for (const c of p.returnCells) {
           const cx = (c % p.size) + 0.5;
           const cy = Math.floor(c / p.size) + 0.5;
@@ -1961,1297 +1674,32 @@ export class WalkMode {
     // Keep the closest, most in-view lights for this frame.
     cands.sort((a, b) => a.score - b.score);
     const nl = Math.min(MAX_LIGHTS, cands.length);
-    this.lightCount = nl;
-    for (let i = 0; i < nl; i++) {
-      const c = cands[i];
-      this.lPrep[i] = c.prep;
-      this.lRid[i] = c.rid;
-      this.lX[i] = c.x;
-      this.lY[i] = c.y;
-      this.lZ[i] = c.z;
-      this.lCr[i] = c.r;
-      this.lCg[i] = c.g;
-      this.lCb[i] = c.b;
-      this.lI[i] = c.i;
-    }
+    for (let i = 0; i < nl; i++) lights.push(cands[i].l);
     if (this.flicker.size > 400) this.flicker.clear();
     this.nearby = { errors: scErrorsNear, links: linksNear, live, dead };
-    return { sprites, voices };
+    return { lights, actors, voices };
   }
 
   /* ---------------- rendering ---------------- */
 
-  private render(): void {
-    const ctx = this.ctx;
-    const img = this.img;
-    if (!img) return;
-    const W = this.W;
-    const H = this.H;
-    const buf = this.buf;
-    const zbuf = this.zbuf;
-    const lin = this.lin;
-    const px = this.px;
-    const py = this.py;
-    const frameDt = Math.min(0.25, Math.max(0.001, this.time - this.lastRenderT));
-
-    const dirX = Math.cos(this.angle);
-    const dirY = Math.sin(this.angle);
-    const tanHalf = Math.tan(FOV / 2);
-    const planeX = -dirY * tanHalf;
-    const planeY = dirX * tanHalf;
-    const f = W / 2 / tanHalf;
-    const horizon = H / 2 + this.bob + Math.tan(this.pitch) * f;
-    const stepH = (2 * tanHalf) / W;
-
-    // Sprite and light gathering comes first: the ceiling pass draws the troffer panels from the
-    // fixture overlay and lit levels this fills in.
-    const { sprites, voices } = this.collectSprites(frameDt);
-    // Start every pixel at the lit haze colour: anything beyond the draw distance or outside the
-    // generated world reads as fog instead of a black hole.
-    for (let i = 0; i < lin.length; i += 3) {
-      lin[i] = HAZE_R;
-      lin[i + 1] = HAZE_G;
-      lin[i + 2] = HAZE_B;
+  private render(dt: number): void {
+    const renderer = this.renderer;
+    if (!renderer) return;
+    const { lights, actors, voices } = this.collectFrame(dt);
+    const preps: Prepared[] = [];
+    if (this.space.kind === 'world') {
+      for (const p of this.prepGrid) if (p) preps.push(p);
+    } else if (this.pocketPrep) {
+      preps.push(this.pocketPrep);
     }
-    const bloomW = this.bloomW;
-    const bloomH = this.bloomH;
-    const bloomA = this.bloomA;
-    const bloomB = this.bloomB;
-    bloomA.fill(0);
-
-    const nL = this.lightCount;
-    const lPrep = this.lPrep;
-    const lRid = this.lRid;
-    const lX = this.lX;
-    const lY = this.lY;
-    const lZ = this.lZ;
-    const lCr = this.lCr;
-    const lCg = this.lCg;
-    const lCb = this.lCb;
-    const lI = this.lI;
-
-    // Per-room light index lists: each pixel only loops the fixtures that belong to its room.
-    const byPrep = new Map<Prepared, Map<number, number[]>>();
-    for (let i = 0; i < nL; i++) {
-      const pr = lPrep[i];
-      if (!pr) continue;
-      let m = byPrep.get(pr);
-      if (!m) {
-        m = new Map();
-        byPrep.set(pr, m);
-      }
-      const rid0 = lRid[i];
-      let list = m.get(rid0);
-      if (!list) {
-        list = [];
-        m.set(rid0, list);
-      }
-      list.push(i);
-    }
-
-    // Direct light at a point: diffuse light from the fixtures of the point's own room lands in
-    // out[0..2], their specular highlights (roughness-driven, Fresnel-weighted) in out[3..5],
-    // fixture light scattered into the volumetric haze in out[6..8] and the Fresnel term in
-    // out[9]. Ambient is added by the caller so it can be scaled by AO and albedo.
-    const shade = (
-      wx: number,
-      wy: number,
-      wz: number,
-      nx: number,
-      ny: number,
-      nz: number,
-      vx: number,
-      vy: number,
-      vz: number,
-      gloss: number,
-      specScale: number,
-      list: number[] | undefined,
-      out: Float32Array,
-    ): void => {
-      let lr = 0;
-      let lg = 0;
-      let lb = 0;
-      let sr = 0;
-      let sg = 0;
-      let sb = 0;
-      let tr = 0;
-      let tg = 0;
-      let tb = 0;
-      const doSpec = gloss > 0.05;
-      // Schlick Fresnel; grazing surfaces catch more highlight and rim light.
-      const ndv = nx * vx + ny * vy + nz * vz;
-      const om = 1 - (ndv > 1 ? 1 : ndv < 0 ? 0 : ndv);
-      const om2 = om * om;
-      const fres = om2 * om2 * om;
-      const fresMul = 0.85 + 0.9 * (FRESNEL_F0 + (1 - FRESNEL_F0) * fres);
-      if (list) {
-        for (let k = 0; k < list.length; k++) {
-          const i = list[k];
-          const dx = lX[i] - wx;
-          const dy = lY[i] - wy;
-          const dz = lZ[i] - wz;
-          const d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 > LIGHT_CUT) continue;
-          const cr = lCr[i];
-          const cg = lCg[i];
-          const cb = lCb[i];
-          // Light scattered into the haze along the view ray does not depend on the normal.
-          const sc = (lI[i] * SCAT_GAIN) / (1 + d2 * SCAT_K);
-          tr += cr * sc;
-          tg += cg * sc;
-          tb += cb * sc;
-          const dot = dx * nx + dy * ny + dz * nz;
-          if (dot <= 0) continue;
-          const inv = 1 / Math.sqrt(d2);
-          const ndl = dot * inv;
-          const att = lI[i] / (1 + d2 * LIGHT_K);
-          const df = att * ndl;
-          lr += cr * df;
-          lg += cg * df;
-          lb += cb * df;
-          if (doSpec && i < SPEC_LIGHTS) {
-            const hx = dx * inv + vx;
-            const hy = dy * inv + vy;
-            const hz = dz * inv + vz;
-            const hl = 1 / Math.sqrt(hx * hx + hy * hy + hz * hz);
-            const ndh = (nx * hx + ny * hy + nz * hz) * hl;
-            if (ndh > 0) {
-              const s2 = ndh * ndh;
-              const s4 = s2 * s2;
-              const s8 = s4 * s4;
-              const s16 = s8 * s8;
-              const s32 = s16 * s16;
-              const s64 = s32 * s32;
-              const p = s16 + (s64 - s16) * gloss;
-              const sp = p * gloss * specScale * att * 1.7 * fresMul;
-              sr += cr * sp;
-              sg += cg * sp;
-              sb += cb * sp;
-            }
-          }
-        }
-      }
-      out[0] = lr;
-      out[1] = lg;
-      out[2] = lb;
-      out[3] = sr;
-      out[4] = sg;
-      out[5] = sb;
-      out[6] = tr;
-      out[7] = tg;
-      out[8] = tb;
-      out[9] = fres;
-    };
-    const lightList = (prep: Prepared, rid: number): number[] | undefined => {
-      const m = byPrep.get(prep);
-      return m ? m.get(rid) : undefined;
-    };
-
-    /* ----- pass 1: wall columns (DDA, textured and lit) ----- */
-
-    for (let x = 0; x < W; x++) {
-      const camX = (2 * (x + 0.5)) / W - 1;
-      const rayX = dirX + planeX * camX;
-      const rayY = dirY + planeY * camX;
-      let mapX = Math.floor(px);
-      let mapY = Math.floor(py);
-      const deltaX = rayX === 0 ? 1e30 : Math.abs(1 / rayX);
-      const deltaY = rayY === 0 ? 1e30 : Math.abs(1 / rayY);
-      let stepX: number;
-      let stepY: number;
-      let sideDistX: number;
-      let sideDistY: number;
-      if (rayX < 0) {
-        stepX = -1;
-        sideDistX = (px - mapX) * deltaX;
-      } else {
-        stepX = 1;
-        sideDistX = (mapX + 1 - px) * deltaX;
-      }
-      if (rayY < 0) {
-        stepY = -1;
-        sideDistY = (py - mapY) * deltaY;
-      } else {
-        stepY = 1;
-        sideDistY = (mapY + 1 - py) * deltaY;
-      }
-      let side = 0;
-      let hit = false;
-      let guard = 0;
-      while (!hit && guard++ < 160) {
-        if (sideDistX < sideDistY) {
-          sideDistX += deltaX;
-          mapX += stepX;
-          side = 0;
-        } else {
-          sideDistY += deltaY;
-          mapY += stepY;
-          side = 1;
-        }
-        const prep = this.prepForCell(mapX, mapY);
-        if (prep === this.voidPrep) {
-          hit = true;
-          side = -1;
-          break;
-        }
-        const li = (mapY - prep.oy) * prep.size + (mapX - prep.ox);
-        const ov = this.overrides.size ? this.overrides.get(ovKey(mapX, mapY)) : undefined;
-        if ((ov ? ov.type : prep.cellType[li]) !== 0) hit = true;
-      }
-      if (!hit) {
-        zbuf[x] = 1e9;
-        continue;
-      }
-      if (side === -1) {
-        // Out of the generated world: treat as a far wall lost in the haze.
-        const perpV = MAX_DIST + 4;
-        zbuf[x] = perpV;
-        for (let y = 0; y < H; y++) {
-          const p0 = (y * W + x) * 3;
-          lin[p0] = HAZE_R;
-          lin[p0 + 1] = HAZE_G;
-          lin[p0 + 2] = HAZE_B;
-        }
-        continue;
-      }
-      let perp = side === 0 ? sideDistX - deltaX : sideDistY - deltaY;
-      if (perp < 0.03) perp = 0.03;
-      zbuf[x] = perp;
-      if (perp > MAX_DIST) continue;
-
-      // Room behind the wall supplies the wall material and ceiling height.
-      const priorX = side === 0 ? mapX - stepX : mapX;
-      const priorY = side === 1 ? mapY - stepY : mapY;
-      const behind = this.prepForCell(priorX, priorY);
-      let rid = -1;
-      if (behind !== this.voidPrep) {
-        const bli = (priorY - behind.oy) * behind.size + (priorX - behind.ox);
-        const bov = this.overrides.size ? this.overrides.get(ovKey(priorX, priorY)) : undefined;
-        if (bov) rid = bov.roomId;
-        else if (bli >= 0 && bli < behind.roomId.length) rid = behind.roomId[bli];
-      }
-      const hostPrep = behind !== this.voidPrep ? behind : this.prepForCell(mapX, mapY);
-      const famIdx = rid >= 0 ? Math.max(0, Math.min(4, hostPrep.fam[rid] ?? 0)) : 0;
-      const ft = hostPrep.tex[famIdx] ?? hostPrep.tex[0];
-      if (!ft) continue;
-      const wt = ft.wall;
-      const ceilH = rid >= 0 ? hostPrep.ceil[rid] || NOMINAL_CEIL : NOMINAL_CEIL;
-      // Walls run floor to the room's true ceiling height (plus a hair to close the seam).
-      const topH = ceilH + 0.03;
-      const br = this.lightForRoom(rid, hostPrep);
-      const hitX = px + perp * rayX;
-      const hitY = py + perp * rayY;
-      const wallCoord = side === 0 ? hitY : hitX;
-      const wallFrac = wallCoord - Math.floor(wallCoord);
-      // Geometry-aware corner flags along the wall face: open neighbours are convex bevels,
-      // solid neighbours with an open diagonal are concave creases that collect AO.
-      let openNeg = false;
-      let openPos = false;
-      let creaseNeg = false;
-      let creasePos = false;
-      if (side === 0) {
-        openNeg = this.cellIsFloor(mapX, mapY - 1);
-        openPos = this.cellIsFloor(mapX, mapY + 1);
-        creaseNeg = !openNeg && this.cellIsFloor(priorX, mapY - 1);
-        creasePos = !openPos && this.cellIsFloor(priorX, mapY + 1);
-      } else {
-        openNeg = this.cellIsFloor(mapX - 1, mapY);
-        openPos = this.cellIsFloor(mapX + 1, mapY);
-        creaseNeg = !openNeg && this.cellIsFloor(mapX - 1, priorY);
-        creasePos = !openPos && this.cellIsFloor(mapX + 1, priorY);
-      }
-      const top = horizon - (f * (topH - EYE)) / perp;
-      const bottom = horizon + (f * EYE) / perp;
-      let y0 = Math.ceil(top);
-      if (y0 < 0) y0 = 0;
-      let y1 = Math.floor(bottom);
-      if (y1 > H - 1) y1 = H - 1;
-      if (y0 > y1) continue;
-
-      // Face normal, wall tangent and texture LOD from the pixel footprint.
-      const fnx = side === 0 ? -stepX : 0;
-      const fny = side === 1 ? -stepY : 0;
-      const tX = side === 0 ? 0 : 1;
-      const tY = side === 0 ? 1 : 0;
-      const invTile = 1 / wt.tile;
-      const fuW = wallCoord * invTile;
-      const fz = perp / f;
-      const along = side === 0 ? Math.abs(rayY) : Math.abs(rayX);
-      const fh = (perp * stepH) / Math.max(0.12, along);
-      const lgF = Math.log2(fz > fh ? fz : fh);
-      let lod = lgF + wt.lodK;
-      if (lod < 0.35) lod = 0.35;
-      let lvl = lod | 0;
-      if (lvl > wt.maxLevel) lvl = wt.maxLevel;
-      const lv = wt.levels[lvl];
-      const trans = fogTrans(perp);
-      const haz = 1 - trans;
-      const ai = rid >= 0 && rid < hostPrep.ambR.length ? rid : 0;
-      const ambR = AMB_BASE * br * hostPrep.ambR[ai];
-      const ambG = AMB_BASE * br * hostPrep.ambG[ai];
-      const ambB = AMB_BASE * br * hostPrep.ambB[ai];
-      const spec = wt.spec;
-      const skirt = wt.skirt;
-      const wList = lightList(hostPrep, rid);
-      const zStep = perp / f;
-      // Wall wear (scuffs, damp, mold) sampled bilinearly at the wall face so marks fade smoothly
-      // along the wall instead of stepping at cell borders.
-      const wallWear = hostPrep.wearWall ? sampleGrid(hostPrep.wearWall, hostPrep.size, hitX - hostPrep.ox, hitY - hostPrep.oy) : 0;
-      let z = EYE + ((horizon - y0) * perp) / f;
-      const vhx = -perp * rayX;
-      const vhy = -perp * rayY;
-      let idx3 = (y0 * W + x) * 3;
-      for (let y = y0; y <= y1; y++, idx3 += W * 3, z -= zStep) {
-        let fv = z * invTile;
-        fv = 1 - (fv - Math.floor(fv));
-        sampleLevel(lv, fuW, fv, S);
-        let ar = S2L[(S[0] * 255) | 0];
-        let ag = S2L[(S[1] * 255) | 0];
-        let ab = S2L[(S[2] * 255) | 0];
-        // Baseboard at the foot of the wall with a thin trim highlight on top.
-        if (skirt > 0.01 && z < 0.14) {
-          const sk = smoothstep(0.128, 0.108, z) * skirt;
-          const trim = smoothstep(0.012, 0.0, Math.abs(z - 0.128)) * skirt;
-          ar = ar * (1 - 0.72 * sk) + 0.012 * sk + 0.03 * trim;
-          ag = ag * (1 - 0.72 * sk) + 0.011 * sk + 0.028 * trim;
-          ab = ab * (1 - 0.7 * sk) + 0.01 * sk + 0.024 * trim;
-        }
-        // Contact ambient occlusion at the floor and ceiling junctions, plus base splash grime.
-        let ao = 0.56 + 0.44 * smoothstep(0.0, 0.34, z);
-        ao *= 0.68 + 0.32 * smoothstep(0.0, 0.28, topH - z);
-        ao *= 1 - 0.1 * smoothstep(0.6, 0.05, z) * (0.35 + 0.65 * S[3]);
-        // Wall wear decals: damp, mold and scuffs, broken up by the texture grain.
-        if (wallWear > 0.01) {
-          const wm = wallWear * (0.45 + 0.55 * smoothstep(0.1, 1.25, z)) * (0.55 + 0.65 * S[3]);
-          const k = wm > 1 ? 1 : wm;
-          ar *= 1 - 0.42 * k;
-          ag *= 1 - 0.46 * k;
-          ab *= 1 - 0.54 * k;
-        }
-        // Rounded convex corners tilt the normal toward the open side; inner creases collect AO.
-        let tilt = 0;
-        let edgeDark = 0;
-        if (openNeg && wallFrac < BEVEL_W) {
-          const t = 1 - wallFrac / BEVEL_W;
-          tilt -= t * 0.9;
-          edgeDark = t * 0.16;
-        }
-        if (openPos && 1 - wallFrac < BEVEL_W) {
-          const t = 1 - (1 - wallFrac) / BEVEL_W;
-          tilt += t * 0.9;
-          if (t * 0.16 > edgeDark) edgeDark = t * 0.16;
-        }
-        if (creaseNeg && wallFrac < BEVEL_W * 2.6) {
-          const c = 0.34 * smoothstep(BEVEL_W * 2.6, 0, wallFrac);
-          if (c > edgeDark) edgeDark = c;
-        }
-        if (creasePos && 1 - wallFrac < BEVEL_W * 2.6) {
-          const c = 0.34 * smoothstep(BEVEL_W * 2.6, 0, 1 - wallFrac);
-          if (c > edgeDark) edgeDark = c;
-        }
-        ao *= 1 - edgeDark;
-        ar *= ao;
-        ag *= ao;
-        ab *= ao;
-
-        const tnx = S[4] * 0.85 + tilt;
-        const tny = S[5] * 0.85;
-        let nx = fnx + tX * tnx;
-        let ny = fny + tY * tnx;
-        let nz = tny;
-        const nl = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
-        nx *= nl;
-        ny *= nl;
-        nz *= nl;
-        const vz = EYE - z;
-        const vl = 1 / Math.sqrt(vhx * vhx + vhy * vhy + vz * vz);
-        let gloss = (1 - S[3]) * spec * 1.4;
-        if (gloss > 1) gloss = 1;
-        shade(hitX, hitY, z, nx, ny, nz, vhx * vl, vhy * vl, vz * vl, gloss, spec, wList, L);
-        const rim = 1 + L[9] * RIM_GAIN * (0.18 + 0.82 * gloss);
-        lin[idx3] = (ar * (ambR * rim + L[0]) + L[3]) * trans + (HAZE_R + L[6]) * haz;
-        lin[idx3 + 1] = (ag * (ambG * rim + L[1]) + L[4]) * trans + (HAZE_G + L[7]) * haz;
-        lin[idx3 + 2] = (ab * (ambB * rim + L[2]) + L[5]) * trans + (HAZE_B + L[8]) * haz;
-      }
-    }
-
-    /* ----- pass 2: ceilings (true per-room heights) and floors, respecting the wall zbuffer ----- */
-
-    const overrides = this.overrides;
-    const hasOv = overrides.size > 0;
-    const curPrep = this.currentPrep;
-    const bright = this.bright;
-    const brightLen = bright.length;
-    const pocketPrep = this.pocketPrep;
-    const gridSx = this.gridSx;
-    const gridSy = this.gridSy;
-    const prepGrid = this.prepGrid;
-    // Rows [0, ceilLimit) look up at ceilings; rows [ceilLimit, H) look down at floors.
-    const ceilLimit = Math.min(H, Math.max(0, Math.ceil(horizon - 0.5)));
-
-    /* ----- pass 2a: ceilings, cast per column so every room shows its own ceiling height ----- */
-
-    for (let x = 0; x < W; x++) {
-      const camX = (2 * (x + 0.5)) / W - 1;
-      const rayX = dirX + planeX * camX;
-      const rayY = dirY + planeY * camX;
-      let mapX = Math.floor(px);
-      let mapY = Math.floor(py);
-      const deltaX = rayX === 0 ? 1e30 : Math.abs(1 / rayX);
-      const deltaY = rayY === 0 ? 1e30 : Math.abs(1 / rayY);
-      let stepX: number;
-      let stepY: number;
-      let sideDistX: number;
-      let sideDistY: number;
-      if (rayX < 0) {
-        stepX = -1;
-        sideDistX = (px - mapX) * deltaX;
-      } else {
-        stepX = 1;
-        sideDistX = (mapX + 1 - px) * deltaX;
-      }
-      if (rayY < 0) {
-        stepY = -1;
-        sideDistY = (py - mapY) * deltaY;
-      } else {
-        stepY = 1;
-        sideDistY = (mapY + 1 - py) * deltaY;
-      }
-      const zWall = zbuf[x];
-      let tEnter = 0;
-      let entrySide = -1;
-      let curY = 0;
-      let pCeil = -1;
-      let pPrep: Prepared | null = null;
-      let pRid = -1;
-      let guard = 0;
-      // Cast the cell the ray is in before stepping, so every cell is drawn over its own span
-      // [tEnter, tExit] and the last floor cell reaches the wall face (no haze gap at the seam).
-      while (curY < ceilLimit && guard++ < 160) {
-        const stepXAxis = sideDistX < sideDistY;
-        const tExit = stepXAxis ? sideDistX : sideDistY;
-        const side = stepXAxis ? 0 : 1;
-        // A ray that starts exactly on a cell border takes one zero-length first step; allow it.
-        if (tEnter >= zWall) break;
-        if (tExit < tEnter - 1e-9 || (tExit <= tEnter && tEnter > 1e-6)) break;
-        const tEnd = tExit < zWall ? tExit : zWall;
-        let prep: Prepared | null = null;
-        if (pocketPrep) {
-          if (mapX >= 0 && mapY >= 0 && mapX < pocketPrep.size && mapY < pocketPrep.size) prep = pocketPrep;
-        } else {
-          const ix = (mapX >> 7) - gridSx + 1;
-          const iy = (mapY >> 7) - gridSy + 1;
-          if (ix >= 0 && ix <= 2 && iy >= 0 && iy <= 2) prep = prepGrid[iy * 3 + ix];
-        }
-        if (!prep) break; // ungenerated neighbour: the wall pass already left haze here
-        const li = (mapY - prep.oy) * prep.size + (mapX - prep.ox);
-        const ov = hasOv ? overrides.get(ovKey(mapX, mapY)) : undefined;
-        if ((ov ? ov.type : prep.cellType[li]) !== 0) break; // wall cell: covered by the wall pass
-        const rid = ov ? ov.roomId : prep.roomId[li];
-        const ceilH = rid >= 0 ? prep.ceil[rid] || NOMINAL_CEIL : NOMINAL_CEIL;
-        const hmE = ceilH - EYE;
-
-        // Visible riser where the ceiling steps down from a taller room into a lower one.
-        if (pPrep && pCeil > ceilH + 0.04 && tEnter > 0.02 && hmE > 0.05) {
-          const yB = horizon - (f * hmE) / tEnter;
-          const r1 = Math.min(ceilLimit - 1, Math.ceil(yB) - 1);
-          if (r1 >= curY) {
-            const pFamIdx = pRid >= 0 && pRid < pPrep.fam.length ? pPrep.fam[pRid] : 0;
-            const pFt = pPrep.tex[pFamIdx] ?? pPrep.tex[0];
-            const pWall = pFt ? pFt.wall : null;
-            const bWallX = px + tEnter * rayX;
-            const bWallY = py + tEnter * rayY;
-            const bCoord = entrySide === 0 ? bWallY : bWallX;
-            const bnx = entrySide === 0 ? -stepX : 0;
-            const bny = entrySide === 1 ? -stepY : 0;
-            const pBr = this.lightForRoom(pRid, pPrep);
-            const pai = pRid >= 0 && pRid < pPrep.ambR.length ? pRid : 0;
-            const bAmbR = AMB_BASE * pBr * pPrep.ambR[pai];
-            const bAmbG = AMB_BASE * pBr * pPrep.ambG[pai];
-            const bAmbB = AMB_BASE * pBr * pPrep.ambB[pai];
-            const bFog = fogTrans(tEnter);
-            const bHaz = 1 - bFog;
-            const bSpec = pWall ? pWall.spec : 0.1;
-            const bInvTile = pWall ? 1 / pWall.tile : 1;
-            const bFoot = Math.max(tEnter * stepH, (tEnter * tEnter) / (f * Math.max(0.4, (pCeil - EYE) * 0.5)));
-            const bLod = Math.max(0.35, Math.log2(bFoot) + (pWall ? pWall.lodK : 0));
-            const bLvl = pWall ? Math.min(pWall.maxLevel, bLod | 0) : 0;
-            const zStepB = tEnter / f;
-            const bList = lightList(pPrep, pRid);
-            let zB = EYE + ((horizon - (curY + 0.5)) * tEnter) / f;
-            for (let y = curY; y <= r1; y++, zB -= zStepB) {
-              let ar: number;
-              let ag: number;
-              let ab: number;
-              let roughB = 0.85;
-              if (pWall) {
-                let fv = zB * bInvTile;
-                fv = 1 - (fv - Math.floor(fv));
-                sampleLevel(pWall.levels[bLvl], bCoord * bInvTile, fv, S);
-                ar = S2L[(S[0] * 255) | 0];
-                ag = S2L[(S[1] * 255) | 0];
-                ab = S2L[(S[2] * 255) | 0];
-                roughB = S[3];
-              } else {
-                ar = 0.3;
-                ag = 0.29;
-                ab = 0.26;
-              }
-              const aoB = (0.62 + 0.38 * smoothstep(0, 0.3, zB)) * (0.7 + 0.3 * smoothstep(0, 0.26, pCeil - zB));
-              ar *= aoB;
-              ag *= aoB;
-              ab *= aoB;
-              const vzB = EYE - zB;
-              const vlB = 1 / Math.sqrt(tEnter * tEnter * (rayX * rayX + rayY * rayY) + vzB * vzB);
-              let glossB = (1 - roughB) * bSpec * 1.4;
-              if (glossB > 1) glossB = 1;
-              shade(bWallX, bWallY, zB, bnx, bny, 0, -tEnter * rayX * vlB, -tEnter * rayY * vlB, vzB * vlB, glossB, bSpec, bList, L);
-              const rimB = 1 + L[9] * RIM_GAIN * (0.18 + 0.82 * glossB);
-              const o3 = (y * W + x) * 3;
-              lin[o3] = (ar * (bAmbR * rimB + L[0]) + L[3]) * bFog + (HAZE_R + L[6]) * bHaz;
-              lin[o3 + 1] = (ag * (bAmbG * rimB + L[1]) + L[4]) * bFog + (HAZE_G + L[7]) * bHaz;
-              lin[o3 + 2] = (ab * (bAmbB * rimB + L[2]) + L[5]) * bFog + (HAZE_B + L[8]) * bHaz;
-            }
-            curY = r1 + 1;
-          }
-        }
-
-        const tN = tEnter < 0.02 ? 0.02 : tEnter;
-        const tF = tEnd < 0.02 ? 0.02 : tEnd;
-        const yNear = horizon - (f * hmE) / tN;
-        const yFar = horizon - (f * hmE) / tF;
-        let y0 = Math.ceil(yNear);
-        if (y0 < curY) y0 = curY;
-        let y1 = Math.floor(yFar);
-        if (y1 > ceilLimit - 1) y1 = ceilLimit - 1;
-        if (y1 >= y0 && hmE > 0.05) {
-          const famIdx = rid >= 0 && rid < prep.fam.length ? prep.fam[rid] : 0;
-          const ft = prep.tex[famIdx] ?? prep.tex[0];
-          if (ft) {
-            const texC = ft.ceil;
-            const br = this.lightForRoom(rid, prep);
-            const ai = rid >= 0 && rid < prep.ambR.length ? rid : 0;
-            const ambR = AMB_BASE * br * prep.ambR[ai];
-            const ambG = AMB_BASE * br * prep.ambG[ai];
-            const ambB = AMB_BASE * br * prep.ambB[ai];
-            const cFi = !ov ? prep.fixIdx[li] : 0;
-            const cFix = cFi > 0 ? prep.fixtures[cFi - 1].x : 0;
-            const cFiy = cFi > 0 ? prep.fixtures[cFi - 1].y : 0;
-            let wallBits = 0;
-            if (!ov) {
-              const lx = mapX - prep.ox;
-              const ly = mapY - prep.oy;
-              const psz = prep.size;
-              const ctA = prep.cellType;
-              if (lx > 0 && ctA[ly * psz + lx - 1] !== 0) wallBits |= 1;
-              if (lx < psz - 1 && ctA[ly * psz + lx + 1] !== 0) wallBits |= 2;
-              if (ly > 0 && ctA[(ly - 1) * psz + lx] !== 0) wallBits |= 4;
-              if (ly < psz - 1 && ctA[(ly + 1) * psz + lx] !== 0) wallBits |= 8;
-            }
-            const wearCeil = prep.wearCeil;
-            const invTileC = 1 / texC.tile;
-            const ceilSpec = texC.spec;
-            const cList = lightList(prep, rid);
-            for (let y = y0; y <= y1; y++) {
-              const dyC = horizon - (y + 0.5);
-              if (dyC <= 0.02) continue;
-              const t = (f * hmE) / dyC;
-              if (t > MAX_DIST) continue;
-              const wx = px + t * rayX;
-              const wy = py + t * rayY;
-              const idx3 = (y * W + x) * 3;
-              const trans = fogTrans(t);
-              const haz = 1 - trans;
-
-              // Recessed troffer: dark metal frame and an inset prismatic diffuser.
-              if (cFi > 0) {
-                const fxp = wx - prep.ox - cFix;
-                const fyp = wy - prep.oy - cFiy;
-                const ax = Math.abs(fxp - 0.5);
-                const ay = Math.abs(fyp - 1.0);
-                if (ax < 0.36 && ay < 0.66) {
-                  const k = cFi - 1;
-                  const lit = prep.fixLit[k];
-                  if (ax < 0.30 && ay < 0.60) {
-                    const uu = (fxp - 0.2) / 0.6;
-                    const vv = (fyp - 0.4) / 1.2;
-                    const efD = Math.min(0.30 - ax, 0.60 - ay);
-                    const edgeFade = smoothstep(0, 0.07, efD);
-                    const centre = Math.hypot((uu - 0.5) * 2, (vv - 0.5) * 2);
-                    const hot = 1 - smoothstep(0, 1.0, centre);
-                    const pu = uu * 6;
-                    const pv = vv * 12;
-                    const fu2 = pu - Math.floor(pu);
-                    const fv2 = pv - Math.floor(pv);
-                    const prismAmt = 1 - smoothstep(3, 12, t);
-                    const prism = Math.min(Math.min(fu2, 1 - fu2) * 6, Math.min(fv2, 1 - fv2) * 12) < 0.1 ? 1 - 0.1 * prismAmt : 1;
-                    const profile = (0.78 + 0.22 * edgeFade) * (0.9 + 0.16 * hot) * prism;
-                    if (lit > 0.03) {
-                      const em = 2.2 * lit * profile;
-                      const er = prep.fixR[k] * em;
-                      const eg = prep.fixG[k] * em;
-                      const eb = prep.fixB[k] * em;
-                      const tR = 0.45 + 0.55 * trans;
-                      lin[idx3] = er * tR + HAZE_R * haz * 0.85;
-                      lin[idx3 + 1] = eg * tR + HAZE_G * haz * 0.85;
-                      lin[idx3 + 2] = eb * tR + HAZE_B * haz * 0.85;
-                      const bi = ((y >> 2) * bloomW + (x >> 2)) * 3;
-                      bloomA[bi] += er * 0.0075;
-                      bloomA[bi + 1] += eg * 0.0075;
-                      bloomA[bi + 2] += eb * 0.0075;
-                    } else {
-                      // Dead diffuser: pale acrylic under room light.
-                      shade(wx, wy, ceilH, 0, 0, -1, 0, 0, -1, 0, 0, cList, L);
-                      const pv2 = profile;
-                      lin[idx3] = (0.46 * (ambR + L[0]) * pv2) * trans + HAZE_R * haz;
-                      lin[idx3 + 1] = (0.46 * (ambG + L[1]) * pv2) * trans + HAZE_G * haz;
-                      lin[idx3 + 2] = (0.44 * (ambB + L[2]) * pv2) * trans + HAZE_B * haz;
-                    }
-                  } else {
-                    // Metal frame lip: darker toward the ceiling tile, a hair of specular on the bevel.
-                    const lip = smoothstep(0.30, 0.36, ax) + smoothstep(0.60, 0.66, ay);
-                    const fk = 1 - 0.5 * (lip > 1 ? 1 : lip);
-                    shade(wx, wy, ceilH, 0, 0, -1, 0, 0, -1, 0.25, 0.4, cList, L);
-                    lin[idx3] = (0.11 * fk * (ambR + L[0]) + L[3] * 0.6) * trans + HAZE_R * haz;
-                    lin[idx3 + 1] = (0.11 * fk * (ambG + L[1]) + L[4] * 0.6) * trans + HAZE_G * haz;
-                    lin[idx3 + 2] = (0.105 * fk * (ambB + L[2]) + L[5] * 0.6) * trans + HAZE_B * haz;
-                  }
-                  continue;
-                }
-              }
-
-              let foot = t * stepH;
-              const footD = (t * t) / (f * hmE);
-              if (footD > foot) foot = footD;
-              let lod = Math.log2(foot < 1e-4 ? 1e-4 : foot) + texC.lodK;
-              if (lod < 0.35) lod = 0.35;
-              let lvl = lod | 0;
-              if (lvl > texC.maxLevel) lvl = texC.maxLevel;
-              sampleLevel(texC.levels[lvl], wx * invTileC, wy * invTileC, S);
-              let ar = S2L[(S[0] * 255) | 0];
-              let ag = S2L[(S[1] * 255) | 0];
-              let ab = S2L[(S[2] * 255) | 0];
-              // Ceiling wear: yellow-brown water stains and mold.
-              if (wearCeil) {
-                const wv = sampleGrid(wearCeil, prep.size, wx - prep.ox, wy - prep.oy);
-                if (wv > 0.01) {
-                  const wk = wv * (0.6 + 0.6 * S[3]);
-                  const k = wk > 1 ? 1 : wk;
-                  ar *= 1 - 0.46 * k;
-                  ag *= 1 - 0.5 * k;
-                  ab *= 1 - 0.58 * k;
-                }
-              }
-              // Wall-adjacency contact AO on the ceiling.
-              if (wallBits) {
-                const fxC = wx - mapX;
-                const fyC = wy - mapY;
-                let aoC = 1;
-                if (wallBits & 1) aoC *= 0.6 + 0.4 * smoothstep(0.0, 0.42, fxC);
-                if (wallBits & 2) aoC *= 0.6 + 0.4 * smoothstep(0.0, 0.42, 1 - fxC);
-                if (wallBits & 4) aoC *= 0.6 + 0.4 * smoothstep(0.0, 0.42, fyC);
-                if (wallBits & 8) aoC *= 0.6 + 0.4 * smoothstep(0.0, 0.42, 1 - fyC);
-                ar *= aoC;
-                ag *= aoC;
-                ab *= aoC;
-              }
-              let nxC = S[4] * 0.8;
-              let nyC = S[5] * 0.8;
-              const nlC = 1 / Math.sqrt(nxC * nxC + nyC * nyC + 1);
-              nxC *= nlC;
-              nyC *= nlC;
-              const nzC = -nlC;
-              let glossC = (1 - S[3]) * ceilSpec * 1.4;
-              if (glossC > 1) glossC = 1;
-              if (glossC > 0.05) {
-                const vxC = px - wx;
-                const vyC = py - wy;
-                const vzC = EYE - ceilH;
-                const vlC = 1 / Math.sqrt(vxC * vxC + vyC * vyC + vzC * vzC);
-                shade(wx, wy, ceilH, nxC, nyC, nzC, vxC * vlC, vyC * vlC, vzC * vlC, glossC, ceilSpec, cList, L);
-              } else {
-                shade(wx, wy, ceilH, nxC, nyC, nzC, 0, 0, -1, 0, 0, cList, L);
-              }
-              const rimC = 1 + L[9] * RIM_GAIN * (0.18 + 0.82 * glossC);
-              lin[idx3] = (ar * (ambR * rimC + L[0]) + L[3]) * trans + (HAZE_R + L[6]) * haz;
-              lin[idx3 + 1] = (ag * (ambG * rimC + L[1]) + L[4]) * trans + (HAZE_G + L[7]) * haz;
-              lin[idx3 + 2] = (ab * (ambB * rimC + L[2]) + L[5]) * trans + (HAZE_B + L[8]) * haz;
-            }
-          }
-          curY = y1 + 1;
-        }
-        pCeil = ceilH;
-        pPrep = prep;
-        pRid = rid;
-        if (tExit >= zWall) break;
-        if (side === 0) {
-          mapX += stepX;
-          sideDistX += deltaX;
-        } else {
-          mapY += stepY;
-          sideDistY += deltaY;
-        }
-        entrySide = side;
-        tEnter = tExit;
-      }
-    }
-
-    /* ----- pass 2b: floors (row cast, wear decals, contact shadow, planar reflection) ----- */
-
-    for (let y = ceilLimit; y < H; y++) {
-      const dyRow = y + 0.5 - horizon;
-      if (dyRow <= 0.3) continue;
-      const rowDist = (f * EYE) / dyRow;
-      if (rowDist > MAX_DIST) continue;
-      const camX0 = -1 + 1 / W;
-      const ray0X = dirX + planeX * camX0;
-      const ray0Y = dirY + planeY * camX0;
-      const stepWx = (rowDist * 2 * planeX) / W;
-      const stepWy = (rowDist * 2 * planeY) / W;
-      let wx = px + rowDist * ray0X;
-      let wy = py + rowDist * ray0Y;
-      const trans = fogTrans(rowDist);
-      const haz = 1 - trans;
-      const footH = rowDist * stepH;
-      const footD = (rowDist * rowDist) / (f * EYE);
-      const footprint = footH > footD ? footH : footD;
-      const lgF = Math.log2(footprint < 1e-4 ? 1e-4 : footprint);
-      const rowBase = y * W;
-      // Per-cell cache: consecutive pixels usually stay in the same metre cell.
-      let lastGx = 0x7fffffff;
-      let lastGy = 0x7fffffff;
-      let cSkip = true;
-      let cPrep: Prepared | null = null;
-      let cRid = -1;
-      let cFt: FamTextures | null = null;
-      let cAmbR = 0;
-      let cAmbG = 0;
-      let cAmbB = 0;
-      let cList: number[] | undefined;
-      let cWall = 0; // bit 1 W, 2 E, 4 N, 8 S: solid neighbour cells (floor contact AO)
-      for (let x = 0; x < W; x++, wx += stepWx, wy += stepWy) {
-        if (rowDist >= zbuf[x]) continue;
-        const gx = Math.floor(wx);
-        const gy = Math.floor(wy);
-        if (gx !== lastGx || gy !== lastGy) {
-          lastGx = gx;
-          lastGy = gy;
-          cSkip = true;
-          cWall = 0;
-          let prep: Prepared | null = null;
-          if (pocketPrep) {
-            if (gx >= 0 && gy >= 0 && gx < pocketPrep.size && gy < pocketPrep.size) prep = pocketPrep;
-          } else {
-            const ix = (gx >> 7) - gridSx + 1;
-            const iy = (gy >> 7) - gridSy + 1;
-            if (ix >= 0 && ix <= 2 && iy >= 0 && iy <= 2) prep = prepGrid[iy * 3 + ix];
-          }
-          if (prep) {
-            const li = (gy - prep.oy) * prep.size + (gx - prep.ox);
-            const ov = hasOv ? overrides.get(ovKey(gx, gy)) : undefined;
-            if (ov ? ov.type === 0 : prep.cellType[li] === 0) {
-              const rid0 = ov ? ov.roomId : prep.roomId[li];
-              const famIdx = rid0 >= 0 && rid0 < prep.fam.length ? prep.fam[rid0] : 0;
-              const ft0 = prep.tex[famIdx] ?? prep.tex[0];
-              if (ft0) {
-                cSkip = false;
-                cPrep = prep;
-                cRid = rid0;
-                cFt = ft0;
-                const br0 = prep === curPrep ? (rid0 >= 0 && rid0 < brightLen ? bright[rid0] : 0.82) : 0.95;
-                const ai0 = rid0 >= 0 && rid0 < prep.ambR.length ? rid0 : 0;
-                cAmbR = AMB_BASE * br0 * prep.ambR[ai0];
-                cAmbG = AMB_BASE * br0 * prep.ambG[ai0];
-                cAmbB = AMB_BASE * br0 * prep.ambB[ai0];
-                cList = lightList(prep, rid0);
-                if (!ov) {
-                  const lx = gx - prep.ox;
-                  const ly = gy - prep.oy;
-                  const psz = prep.size;
-                  const ct = prep.cellType;
-                  if (lx > 0 && ct[ly * psz + lx - 1] !== 0) cWall |= 1;
-                  if (lx < psz - 1 && ct[ly * psz + lx + 1] !== 0) cWall |= 2;
-                  if (ly > 0 && ct[(ly - 1) * psz + lx] !== 0) cWall |= 4;
-                  if (ly < psz - 1 && ct[(ly + 1) * psz + lx] !== 0) cWall |= 8;
-                }
-              }
-            }
-          }
-        }
-        if (cSkip || !cPrep || !cFt) continue;
-        const prep = cPrep;
-        const rid = cRid;
-        const ambR = cAmbR;
-        const ambG = cAmbG;
-        const ambB = cAmbB;
-        const tex = cFt.floor;
-        const idx3 = (rowBase + x) * 3;
-
-        let ao = 1;
-        if (cWall) {
-          const fx = wx - gx;
-          const fy = wy - gy;
-          if (cWall & 1) ao *= 0.56 + 0.44 * smoothstep(0.0, 0.42, fx);
-          if (cWall & 2) ao *= 0.56 + 0.44 * smoothstep(0.0, 0.42, 1 - fx);
-          if (cWall & 4) ao *= 0.56 + 0.44 * smoothstep(0.0, 0.42, fy);
-          if (cWall & 8) ao *= 0.56 + 0.44 * smoothstep(0.0, 0.42, 1 - fy);
-        }
-        const invTile = 1 / tex.tile;
-        let lod = lgF + tex.lodK;
-        if (lod < 0.35) lod = 0.35;
-        let lvl = lod | 0;
-        if (lvl > tex.maxLevel) lvl = tex.maxLevel;
-        sampleLevel(tex.levels[lvl], wx * invTile, wy * invTile, S);
-        let ar = S2L[(S[0] * 255) | 0] * ao;
-        let ag = S2L[(S[1] * 255) | 0] * ao;
-        let ab = S2L[(S[2] * 255) | 0] * ao;
-
-        // Wear decals, wetness and contact / soft directional prop shadows.
-        const lxw = wx - prep.ox;
-        const lyw = wy - prep.oy;
-        let wet = 0;
-        if (prep.wearFloor) {
-          const dirt = sampleGrid(prep.wearFloor, prep.size, lxw, lyw);
-          if (dirt > 0.01) {
-            let dm = dirt * (0.62 + 0.55 * S[3]);
-            if (dm > 1) dm = 1;
-            ar *= 1 - 0.36 * dm;
-            ag *= 1 - 0.38 * dm;
-            ab *= 1 - 0.44 * dm;
-          }
-        }
-        if (prep.wearWet) wet = sampleGrid(prep.wearWet, prep.size, lxw, lyw);
-        let sh = 0;
-        if (prep.shadow) {
-          sh = sampleGrid(prep.shadow, prep.size * 2, lxw * 2, lyw * 2);
-          if (sh > 0.01) {
-            const k = 1 - 0.85 * sh;
-            ar *= k;
-            ag *= k;
-            ab *= k;
-          }
-        }
-        if (wet > 0.01) {
-          ar *= 1 - 0.1 * wet;
-          ag *= 1 - 0.07 * wet;
-          ab *= 1 - 0.035 * wet;
-        }
-
-        // Tangent-space normal map → world normal, wet film sharpens it.
-        let nx = S[4] * 0.8;
-        let ny = S[5] * 0.8;
-        const nl = 1 / Math.sqrt(nx * nx + ny * ny + 1);
-        nx *= nl;
-        ny *= nl;
-        const nz = nl;
-        const rough = S[3] * (1 - 0.78 * wet);
-        let gloss = (1 - rough) * tex.spec * 1.4;
-        if (gloss > 1) gloss = 1;
-        const vx = px - wx;
-        const vy = py - wy;
-        if (gloss > 0.05) {
-          const vl = 1 / Math.sqrt(vx * vx + vy * vy + EYE * EYE);
-          shade(wx, wy, 0, nx, ny, nz, vx * vl, vy * vl, EYE * vl, gloss, tex.spec, cList, L);
-        } else {
-          shade(wx, wy, 0, nx, ny, nz, 0, 0, 1, 0, 0, cList, L);
-        }
-
-        // Planar reflection on glossy / wet floors: sample the mirrored scene above the horizon.
-        let reflW = 0;
-        let rr = 0;
-        let rg = 0;
-        let rb = 0;
-        const fres = L[9];
-        if (gloss > 0.16 && fres > 0.015) {
-          const yR = 2 * horizon - (y + 0.5);
-          if (yR > 0.5 && yR < H - 1.5) {
-            const bw = 0.6 + S[3] * 6;
-            let sy0 = yR - bw;
-            let sy1 = yR + bw;
-            let syc = yR;
-            if (sy0 < 0) sy0 = 0;
-            else if (sy0 > H - 1.001) sy0 = H - 1.001;
-            if (sy1 < 0) sy1 = 0;
-            else if (sy1 > H - 1.001) sy1 = H - 1.001;
-            if (syc < 0) syc = 0;
-            else if (syc > H - 1.001) syc = H - 1.001;
-            const r0 = ((syc | 0) * W + x) * 3;
-            const r1 = ((sy0 | 0) * W + x) * 3;
-            const r2 = ((sy1 | 0) * W + x) * 3;
-            rr = lin[r0] * 0.5 + (lin[r1] + lin[r2]) * 0.25;
-            rg = lin[r0 + 1] * 0.5 + (lin[r1 + 1] + lin[r2 + 1]) * 0.25;
-            rb = lin[r0 + 2] * 0.5 + (lin[r1 + 2] + lin[r2 + 2]) * 0.25;
-            reflW = REFL_GAIN * fres * gloss;
-            if (reflW > 0.55) reflW = 0.55;
-          }
-        }
-
-        const rim = 1 + fres * RIM_GAIN * (0.18 + 0.82 * gloss);
-        const spk = 1 - 0.75 * sh;
-        let dr = ar * (ambR * rim + L[0]) + L[3] * spk;
-        let dg = ag * (ambG * rim + L[1]) + L[4] * spk;
-        let db = ab * (ambB * rim + L[2]) + L[5] * spk;
-        if (reflW > 0.001) {
-          const inv = 1 - reflW;
-          dr = dr * inv + rr * reflW;
-          dg = dg * inv + rg * reflW;
-          db = db * inv + rb * reflW;
-        }
-        lin[idx3] = dr * trans + (HAZE_R + L[6]) * haz;
-        lin[idx3 + 1] = dg * trans + (HAZE_G + L[7]) * haz;
-        lin[idx3 + 2] = db * trans + (HAZE_B + L[8]) * haz;
-      }
-    }
-
-    /* ----- pass 3: textured sprites (props, signs, actors) ----- */
-
-    const invDet = 1 / (planeX * dirY - dirX * planeY);
-    const drawList: Array<{ s: Sprite; tx: number; ty: number }> = [];
-    for (const s of sprites) {
-      const relX = s.x - px;
-      const relY = s.y - py;
-      const ty = invDet * (-planeY * relX + planeX * relY);
-      if (ty <= 0.18 || ty > MAX_DIST) continue;
-      const tx = invDet * (dirY * relX - dirX * relY);
-      drawList.push({ s, tx, ty });
-    }
-    drawList.sort((a, b) => b.ty - a.ty);
-
-    for (const { s, tx, ty } of drawList) {
-      const screenX = (W / 2) * (1 + tx / ty);
-      const ppm = f / ty;
-      const halfPx = Math.max(1.4, s.halfW * ppm);
-      const yTop = horizon - (f * (s.zTop - EYE)) / ty;
-      const yBot = horizon - (f * (s.zBase - EYE)) / ty;
-      const left = screenX - halfPx;
-      const right = screenX + halfPx;
-      const wPx = right - left;
-      const hPx = yBot - yTop;
-      if (hPx <= 0.3 || wPx <= 0.3) continue;
-      const x0 = Math.max(0, Math.floor(left));
-      const x1 = Math.min(W - 1, Math.ceil(right));
-      const y0 = Math.max(0, Math.floor(yTop));
-      const y1 = Math.min(H - 1, Math.ceil(yBot));
-      if (x0 > x1 || y0 > y1) continue;
-      const trans = fogTrans(ty);
-      const haz = 1 - trans;
-
-      // Sprite lighting: emissive sprites ignore scene light; the rest use room ambient plus
-      // the fixtures of their own room on a camera-facing billboard normal.
-      let lr: number;
-      let lg: number;
-      let lb: number;
-      const dxc = px - s.x;
-      const dyc = py - s.y;
-      const dl = Math.hypot(dxc, dyc) || 1;
-      const nx = dxc / dl;
-      const ny = dyc / dl;
-      const zc = (s.zBase + s.zTop) * 0.5;
-      if (s.em > 0) {
-        lr = s.tint[0] * s.em;
-        lg = s.tint[1] * s.em;
-        lb = s.tint[2] * s.em;
-      } else {
-        lr = AMB_BASE * s.light * AMB_R * s.tint[0];
-        lg = AMB_BASE * s.light * AMB_G * s.tint[1];
-        lb = AMB_BASE * s.light * AMB_B * s.tint[2];
-        const sss = s.sss;
-        for (let i = 0; i < nL; i++) {
-          if (s.prep && (lPrep[i] !== s.prep || lRid[i] !== s.rid)) continue;
-          const ddx = lX[i] - s.x;
-          const ddy = lY[i] - s.y;
-          const ddz = lZ[i] - zc;
-          const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-          if (d2 > LIGHT_CUT) continue;
-          const inv = 1 / Math.sqrt(d2);
-          const ndl = (ddx * nx + ddy * ny + ddz * 0.75) * inv;
-          if (ndl > 0) {
-            const att = (lI[i] / (1 + d2 * LIGHT_K)) * (ndl > 1 ? 1 : ndl) * s.light;
-            lr += lCr[i] * att * s.tint[0];
-            lg += lCg[i] * att * s.tint[1];
-            lb += lCb[i] * att * s.tint[2];
-          }
-          if (sss) {
-            // Subsurface scattering: light on the far side of the billboard glows through
-            // thin translucent materials (leaves, pale plastic, the cooler bottle).
-            const back = -(ddx * inv * nx + ddy * inv * ny);
-            if (back > 0.05) {
-              const att = (lI[i] / (1 + d2 * LIGHT_K)) * s.light * back * 0.85;
-              lr += lCr[i] * att * s.tint[0] * sss[0];
-              lg += lCg[i] * att * s.tint[1] * sss[1];
-              lb += lCb[i] * att * s.tint[2] * sss[2];
-            }
-          }
-        }
-      }
-
-      const tex = s.tex;
-      const tw = tex.w;
-      const th = tex.h;
-      const invW = tw / wPx;
-      const invH = th / hPx;
-      const pointSample = wPx < tw * 0.6;
-      const TR = tex.r;
-      const TG = tex.g;
-      const TB = tex.b;
-      const TA = tex.a;
-      const spriteTrans = s.em > 0 ? 0.4 + 0.6 * trans : trans;
-      const spriteHaze = 1 - spriteTrans;
-      for (let y = y0; y <= y1; y++) {
-        const v = (y + 0.5 - yTop) * invH - 0.5;
-        for (let x = x0; x <= x1; x++) {
-          if (ty >= zbuf[x]) continue;
-          const u = (x + 0.5 - left) * invW - 0.5;
-          let sr: number;
-          let sg: number;
-          let sb: number;
-          let sa: number;
-          if (pointSample) {
-            const ix = Math.max(0, Math.min(tw - 1, Math.round(u)));
-            const iy = Math.max(0, Math.min(th - 1, Math.round(v)));
-            const ti = iy * tw + ix;
-            sa = TA[ti] * (1 / 255);
-            if (sa < 0.08) continue;
-            sr = TR[ti];
-            sg = TG[ti];
-            sb = TB[ti];
-          } else {
-            const cx = Math.max(0, Math.min(tw - 1.001, u));
-            const cy = Math.max(0, Math.min(th - 1.001, v));
-            const ix = cx | 0;
-            const iy = cy | 0;
-            const fx = cx - ix;
-            const fy = cy - iy;
-            const i00 = iy * tw + ix;
-            const i10 = i00 + 1;
-            const i01 = i00 + tw;
-            const i11 = i01 + 1;
-            const w00 = (1 - fx) * (1 - fy);
-            const w10 = fx * (1 - fy);
-            const w01 = (1 - fx) * fy;
-            const w11 = fx * fy;
-            sa = (TA[i00] * w00 + TA[i10] * w10 + TA[i01] * w01 + TA[i11] * w11) * (1 / 255);
-            if (sa < 0.035) continue;
-            sr = TR[i00] * w00 + TR[i10] * w10 + TR[i01] * w01 + TR[i11] * w11;
-            sg = TG[i00] * w00 + TG[i10] * w10 + TG[i01] * w01 + TG[i11] * w11;
-            sb = TB[i00] * w00 + TB[i10] * w10 + TB[i01] * w01 + TB[i11] * w11;
-          }
-          const p = (y * W + x) * 3;
-          const cr = S2L[(sr * 0.999) | 0] * lr * spriteTrans + HAZE_R * spriteHaze;
-          const cg = S2L[(sg * 0.999) | 0] * lg * spriteTrans + HAZE_G * spriteHaze;
-          const cb = S2L[(sb * 0.999) | 0] * lb * spriteTrans + HAZE_B * spriteHaze;
-          const inv = 1 - sa;
-          lin[p] = lin[p] * inv + cr * sa;
-          lin[p + 1] = lin[p + 1] * inv + cg * sa;
-          lin[p + 2] = lin[p + 2] * inv + cb * sa;
-        }
-      }
-
-      // Soft bloom halo around emissive sprites (exit signs, screens, anachronisms).
-      if (s.em > 0 && s.bloom > 0) {
-        const bcx = screenX * 0.25;
-        const bcy = ((yTop + yBot) * 0.5) * 0.25;
-        const rad = Math.max(1.5, halfPx * 0.25 * 1.8);
-        const r0 = Math.ceil(rad * 2.2);
-        const hr = s.tint[0] * s.em * s.bloom * 0.16;
-        const hg = s.tint[1] * s.em * s.bloom * 0.16;
-        const hb = s.tint[2] * s.em * s.bloom * 0.16;
-        const bx0 = Math.max(0, Math.floor(bcx - r0));
-        const bx1 = Math.min(bloomW - 1, Math.ceil(bcx + r0));
-        const by0 = Math.max(0, Math.floor(bcy - r0));
-        const by1 = Math.min(bloomH - 1, Math.ceil(bcy + r0));
-        for (let by = by0; by <= by1; by++) {
-          for (let bx = bx0; bx <= bx1; bx++) {
-            const ddx = (bx + 0.5 - bcx) / rad;
-            const ddy = (by + 0.5 - bcy) / rad;
-            const g = Math.exp(-(ddx * ddx + ddy * ddy) * 1.7);
-            const bi = (by * bloomW + bx) * 3;
-            bloomA[bi] += hr * g;
-            bloomA[bi + 1] += hg * g;
-            bloomA[bi + 2] += hb * g;
-          }
-        }
-      }
-    }
-
-    /* ----- bloom blur (quarter resolution, separable) ----- */
-
-    for (let y = 0; y < bloomH; y++) {
-      for (let x = 0; x < bloomW; x++) {
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        let wsum = 0;
-        for (let k = -3; k <= 3; k++) {
-          const xx = x + k;
-          if (xx < 0 || xx >= bloomW) continue;
-          const ak = k < 0 ? -k : k;
-          const w = 5 - ak;
-          const bi = (y * bloomW + xx) * 3;
-          r += bloomA[bi] * w;
-          g += bloomA[bi + 1] * w;
-          b += bloomA[bi + 2] * w;
-          wsum += w;
-        }
-        const bi = (y * bloomW + x) * 3;
-        bloomB[bi] = r / wsum;
-        bloomB[bi + 1] = g / wsum;
-        bloomB[bi + 2] = b / wsum;
-      }
-    }
-    for (let y = 0; y < bloomH; y++) {
-      for (let x = 0; x < bloomW; x++) {
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        let wsum = 0;
-        for (let k = -3; k <= 3; k++) {
-          const yy = y + k;
-          if (yy < 0 || yy >= bloomH) continue;
-          const ak = k < 0 ? -k : k;
-          const w = 5 - ak;
-          const bi = (yy * bloomW + x) * 3;
-          r += bloomB[bi] * w;
-          g += bloomB[bi + 1] * w;
-          b += bloomB[bi + 2] * w;
-          wsum += w;
-        }
-        const bi = (y * bloomW + x) * 3;
-        bloomA[bi] = r / wsum;
-        bloomA[bi + 1] = g / wsum;
-        bloomA[bi + 2] = b / wsum;
-      }
-    }
-
-    /* ----- pass 4: bloom composite, ACES filmic tone map, vignette, grain ----- */
-
-    const outBuf = this.aaBuf;
-    const luma = this.lumaBuf;
-    this.frameNo = (this.frameNo + 1) & 1023;
-    const grainSeed = this.frameNo * 17 + 3;
-    const invW2 = 1 / (W * 0.5);
-    const invH2 = 1 / (H * 0.5);
-    const maxBx = bloomW - 1.001;
-    const maxBy = bloomH - 1.001;
-    for (let y = 0; y < H; y++) {
-      const nyy = (y + 0.5 - H * 0.5) * invH2;
-      const byf = Math.min(maxBy, Math.max(0, y * 0.25 - 0.375));
-      const by = byf | 0;
-      const fyB = byf - by;
-      const rowB0 = by * bloomW;
-      const rowB1 = by + 1 < bloomH ? (by + 1) * bloomW : rowB0;
-      for (let x = 0; x < W; x++) {
-        const nxx = (x + 0.5 - W * 0.5) * invW2;
-        const r2 = nxx * nxx + nyy * nyy;
-        const vig = 1 - 0.2 * Math.min(1, r2 * 0.6);
-        const bxf = Math.min(maxBx, Math.max(0, x * 0.25 - 0.375));
-        const bx = bxf | 0;
-        const fxB = bxf - bx;
-        const b00 = (rowB0 + bx) * 3;
-        const b10 = b00 + 3;
-        const b01 = (rowB1 + bx) * 3;
-        const b11 = b01 + 3;
-        const w00 = (1 - fxB) * (1 - fyB);
-        const w10 = fxB * (1 - fyB);
-        const w01 = (1 - fxB) * fyB;
-        const w11 = fxB * fyB;
-        const p = (y * W + x) * 3;
-        let cr = lin[p] * EXPOSURE + (bloomA[b00] * w00 + bloomA[b10] * w10 + bloomA[b01] * w01 + bloomA[b11] * w11) * BLOOM_STRENGTH;
-        let cg = lin[p + 1] * EXPOSURE + (bloomA[b00 + 1] * w00 + bloomA[b10 + 1] * w10 + bloomA[b01 + 1] * w01 + bloomA[b11 + 1] * w11) * BLOOM_STRENGTH;
-        let cb = lin[p + 2] * EXPOSURE + (bloomA[b00 + 2] * w00 + bloomA[b10 + 2] * w10 + bloomA[b01 + 2] * w01 + bloomA[b11 + 2] * w11) * BLOOM_STRENGTH;
-        cr *= vig;
-        cg *= vig;
-        cb *= vig;
-        // ACES filmic curve (Narkowicz fit): filmic highlight roll-off, no clipping.
-        cr = (cr * (2.51 * cr + 0.03)) / (cr * (2.43 * cr + 0.59) + 0.14);
-        cg = (cg * (2.51 * cg + 0.03)) / (cg * (2.43 * cg + 0.59) + 0.14);
-        cb = (cb * (2.51 * cb + 0.03)) / (cb * (2.43 * cb + 0.59) + 0.14);
-        if (cr > 1) cr = 1;
-        else if (cr < 0) cr = 0;
-        if (cg > 1) cg = 1;
-        else if (cg < 0) cg = 0;
-        if (cb > 1) cb = 1;
-        else if (cb < 0) cb = 0;
-        const gr = (ihash(x + grainSeed * 13, y + 7) - 0.5) * 7;
-        let r = L2S[(cr * (L2S_N - 1)) | 0] * 255 + gr;
-        let g = L2S[(cg * (L2S_N - 1)) | 0] * 255 + gr;
-        let b = L2S[(cb * (L2S_N - 1)) | 0] * 255 + gr;
-        if (r < 0) r = 0;
-        else if (r > 255) r = 255;
-        if (g < 0) g = 0;
-        else if (g > 255) g = 255;
-        if (b < 0) b = 0;
-        else if (b > 255) b = 255;
-        const ri = r | 0;
-        const gi = g | 0;
-        const bi = b | 0;
-        outBuf[y * W + x] = 0xff000000 | (bi << 16) | (gi << 8) | ri;
-        luma[y * W + x] = (ri * 0.299 + gi * 0.587 + bi * 0.114) * (1 / 255);
-      }
-    }
-
-    /* ----- anti-aliasing: edge-directed blend along detected luma edges (mipmaps first) ----- */
-
-    for (let x = 0; x < W; x++) {
-      buf[x] = outBuf[x];
-      buf[(H - 1) * W + x] = outBuf[(H - 1) * W + x];
-    }
-    for (let y = 1; y < H - 1; y++) {
-      const row = y * W;
-      buf[row] = outBuf[row];
-      buf[row + W - 1] = outBuf[row + W - 1];
-      for (let x = 1; x < W - 1; x++) {
-        const i = row + x;
-        const c = outBuf[i];
-        const lC = luma[i];
-        const lN = luma[i - W];
-        const lS = luma[i + W];
-        const lW = luma[i - 1];
-        const lE = luma[i + 1];
-        let mn = lC;
-        let mx = lC;
-        if (lN < mn) mn = lN;
-        if (lN > mx) mx = lN;
-        if (lS < mn) mn = lS;
-        if (lS > mx) mx = lS;
-        if (lW < mn) mn = lW;
-        if (lW > mx) mx = lW;
-        if (lE < mn) mn = lE;
-        if (lE > mx) mx = lE;
-        const con = mx - mn;
-        if (con < 0.06) {
-          buf[i] = c;
-          continue;
-        }
-        // Edge tangent = perpendicular to the luma gradient; blend along it to soften stairs.
-        const gx = lW - lE;
-        const gy = lN - lS;
-        const gl = Math.sqrt(gx * gx + gy * gy);
-        if (gl < 1e-4) {
-          buf[i] = c;
-          continue;
-        }
-        const ux = -gy / gl;
-        const uy = gx / gl;
-        samplePacked(outBuf, W, H, x + ux * 1.35, y + uy * 1.35, AA_T);
-        const t1r = AA_T[0];
-        const t1g = AA_T[1];
-        const t1b = AA_T[2];
-        samplePacked(outBuf, W, H, x - ux * 1.35, y - uy * 1.35, AA_T);
-        const amt = 0.46 * smoothstep(0.06, 0.24, con);
-        const r = (c & 255) * (1 - amt) + (t1r + AA_T[0]) * 0.5 * amt;
-        const g = ((c >>> 8) & 255) * (1 - amt) + (t1g + AA_T[1]) * 0.5 * amt;
-        const b = ((c >>> 16) & 255) * (1 - amt) + (t1b + AA_T[2]) * 0.5 * amt;
-        const ri = r > 255 ? 255 : r < 0 ? 0 : r | 0;
-        const gi = g > 255 ? 255 : g < 0 ? 0 : g | 0;
-        const bi = b > 255 ? 255 : b < 0 ? 0 : b | 0;
-        buf[i] = 0xff000000 | (bi << 16) | (gi << 8) | ri;
-      }
-    }
-
-    ctx.putImageData(img, 0, 0);
-
+    renderer.render({
+      cam: { x: this.px, eyeY: EYE + this.bob * 0.018, z: this.py, yaw: this.angle, pitch: this.pitch, fovY: FOV },
+      preps,
+      lights,
+      actors,
+      time: this.time,
+    });
     // Hum voices (world space) and audio update.
-    this.audio.update(voices, { x: px, y: py, angle: this.angle });
+    this.audio.update(voices, { x: this.px, y: this.py, angle: this.angle });
   }
 }

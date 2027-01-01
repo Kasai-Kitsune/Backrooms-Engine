@@ -20,6 +20,7 @@ import {
   type InspectorSelection,
   type OverlayId,
 } from './inspector';
+import { library } from './materials';
 import { ScLoader } from './scLoader';
 import { WalkMode, type WalkStatus } from './walk';
 
@@ -554,7 +555,7 @@ function renderWalkPanel(): void {
   sidePanel.innerHTML = `
     <div class="panel-head">
       <div class="panel-title">Walk prototype ${spacePill}</div>
-      <div class="panel-sub">software raycaster on the 1 m grid · seed “${esc(world.seedLabel)}”</div>
+      <div class="panel-sub">WebGL2 geometry renderer on the 1 m grid · seed “${esc(world.seedLabel)}”</div>
     </div>
     <div class="panel-body">
       <div class="sec">
@@ -782,6 +783,21 @@ walk.setWorld(world);
 const bootSpawn = world.getSpawn();
 const bootSc = world.getSuperChunk(0, 0);
 selectCell(bootSc, Math.floor(bootSpawn.x), Math.floor(bootSpawn.y));
+
+/* Poly Haven splash: always shown on load, removed once textures and the world are ready. */
+{
+  const splash = document.getElementById('phSplash');
+  let done = false;
+  const hide = (): void => {
+    if (done || !splash) return;
+    done = true;
+    splash.classList.add('hide');
+    window.setTimeout(() => splash.remove(), 700);
+  };
+  const minShow = new Promise<void>((resolve) => window.setTimeout(resolve, 1700));
+  void Promise.all([library.whenReady(), minShow]).then(hide);
+  window.setTimeout(hide, 9000);
+}
 
 // Development-only handles for profiling in the browser console.
 if ((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV) {
