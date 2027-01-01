@@ -23,6 +23,7 @@ import { library, type MaterialDef } from './materials';
 import { ARCH_STRIDE, PROP_STRIDE, PropBuilder, type ArchBatchData, type PropBatchData } from './mesh';
 import type { Prepared } from './prep';
 import { getArtCanvas } from './propArt';
+import { MAP_SHEAR, type MapLodData } from './mapLod';
 import { buildActorGeometry } from './props3d';
 import * as SH from './rendererShaders';
 
@@ -58,6 +59,30 @@ export interface RenderFrame {
   lights: RenderLight[];
   actors: RenderActor[];
   time: number;
+}
+
+export interface MapRenderCamera {
+  cx: number;
+  cy: number;
+  /** View size in CSS pixels. */
+  w: number;
+  h: number;
+  /** Map zoom in CSS pixels per metre. */
+  ppm: number;
+}
+
+/** GPU copy of one map LOD mesh and its baked light map; owned by the caller through this handle. */
+export interface MapLodHandle {
+  ox: number;
+  oy: number;
+  size: number;
+  batches: BatchGPU[];
+  light: WebGLTexture;
+}
+
+export interface MapRenderFrame {
+  cam: MapRenderCamera;
+  lods: MapLodHandle[];
 }
 
 type Bounds = [number, number, number, number, number, number];
@@ -145,6 +170,9 @@ export class WalkRenderer {
   private pBlur!: Prog;
   private pComposite!: Prog;
   private pFXAA!: Prog;
+  private pMap!: Prog;
+
+  private mapVP = mat4();
 
   private emptyVAO!: WebGLVertexArrayObject;
   private lensVAO!: WebGLVertexArrayObject;
@@ -247,6 +275,7 @@ export class WalkRenderer {
     this.pBlur = prog(SH.FS_VS, SH.BLUR_FS, 'blur', ['uSrc', 'uDir']);
     this.pComposite = prog(SH.FS_VS, SH.COMPOSITE_FS, 'composite', ['uHDR', 'uBloom', 'uBloomStrength', 'uExposure', 'uTime']);
     this.pFXAA = prog(SH.FS_VS, SH.FXAA_FS, 'fxaa', ['uSrc', 'uTexel']);
+    this.pMap = prog(SH.MAP_VS, SH.MAP_FS, 'map', ['uViewProj', 'uAlbedo', 'uLight', 'uTile', 'uTint', 'uPrepSize', 'uPrepOff']);
 
     // Sampler units (fixed per program).
     gl.useProgram(this.pArch.p);
@@ -284,6 +313,9 @@ export class WalkRenderer {
     gl.uniform1i(this.pComposite.u.uBloom, 1);
     gl.useProgram(this.pFXAA.p);
     gl.uniform1i(this.pFXAA.u.uSrc, 0);
+    gl.useProgram(this.pMap.p);
+    gl.uniform1i(this.pMap.u.uAlbedo, 0);
+    gl.uniform1i(this.pMap.u.uLight, 1);
     gl.useProgram(null);
 
     // Fullscreen triangle VAO.
@@ -606,6 +638,97 @@ export class WalkRenderer {
     }
   }
 
+  /* ---------------- Inspector map preview LODs ---------------- */
+
+  uploadMapLod(lod: MapLodData): MapLodHandle {
+    const batches = lod.batches.map((b) => this.makeBatch(b, false));
+    const gl = this.gl;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, lod.size, lod.size, 0, gl.RGBA, gl.UNSIGNED_BYTE, lod.light);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    // The GPU owns the mesh and light map now; release the CPU copies to keep memory low.
+    lod.batches = [];
+    lod.light = new Uint8Array(0);
+    return { ox: lod.ox, oy: lod.oy, size: lod.size, batches, light: tex };
+  }
+
+  dropMapLod(handle: MapLodHandle): void {
+    const gl = this.gl;
+    for (const b of handle.batches) {
+      gl.deleteVertexArray(b.vao);
+      gl.deleteBuffer(b.vbo);
+      gl.deleteBuffer(b.ibo);
+    }
+    gl.deleteTexture(handle.light);
+  }
+
+  /** Draw the Inspector's bird's-eye preview into the canvas (no HDR targets, no Walk passes). */
+  renderMap(frame: MapRenderFrame): void {
+    const gl = this.gl;
+    const dw = gl.drawingBufferWidth;
+    const dh = gl.drawingBufferHeight;
+    if (dw < 2 || dh < 2) return;
+    const cam = frame.cam;
+    const vx = cam.w / (2 * cam.ppm);
+    const vy = cam.h / (2 * cam.ppm);
+    if (!(vx > 0) || !(vy > 0)) return;
+    // Orthographic top-down view aligned with the 2D map. Wall height shifts projected positions
+    // up and right (oblique cutaway), while floors stay at their exact map position.
+    const m = this.mapVP;
+    m.fill(0);
+    m[0] = 1 / vx;
+    m[4] = MAP_SHEAR / vx;
+    m[5] = MAP_SHEAR / vy;
+    m[6] = -0.5;
+    m[9] = -1 / vy;
+    m[12] = -cam.cx / vx;
+    m[13] = cam.cy / vy;
+    m[14] = 0.5;
+    m[15] = 1;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, dw, dh);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+    gl.colorMask(true, true, true, true);
+    gl.clearColor(7 / 255, 8 / 255, 10 / 255, 1);
+    gl.clearDepth(1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    const mats = library.materials;
+    const micro = this.sets.get('micro');
+    gl.useProgram(this.pMap.p);
+    const u = this.pMap.u;
+    gl.uniformMatrix4fv(u.uViewProj, false, m);
+    for (const g of frame.lods) {
+      this.texUnit(1, g.light);
+      gl.uniform1f(u.uPrepSize, g.size);
+      gl.uniform2f(u.uPrepOff, g.ox, g.oy);
+      for (const b of g.batches) {
+        const mat = mats[b.matId];
+        if (!mat) continue;
+        const set = this.sets.get(mat.setKey) ?? micro;
+        if (!set) continue;
+        this.texUnit(0, set.albedo);
+        gl.uniform1f(u.uTile, mat.tile);
+        gl.uniform3f(u.uTint, mat.tint[0], mat.tint[1], mat.tint[2]);
+        gl.bindVertexArray(b.vao);
+        gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0);
+      }
+    }
+    gl.bindVertexArray(null);
+  }
+
   dispose(): void {
     const gl = this.gl;
     this.freeGBuf(this.gb);
@@ -632,7 +755,7 @@ export class WalkRenderer {
     gl.deleteVertexArray(this.emptyVAO);
     gl.deleteVertexArray(this.lensVAO);
     gl.deleteBuffer(this.lensVBO);
-    for (const pr of [this.pArch, this.pProp, this.pLens, this.pDepthArch, this.pDepthProp, this.pSSAO, this.pSSAOBlur, this.pLight, this.pBright, this.pBlur, this.pComposite, this.pFXAA]) {
+    for (const pr of [this.pArch, this.pProp, this.pLens, this.pDepthArch, this.pDepthProp, this.pSSAO, this.pSSAOBlur, this.pLight, this.pBright, this.pBlur, this.pComposite, this.pFXAA, this.pMap]) {
       gl.deleteProgram(pr.p);
     }
   }

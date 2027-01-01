@@ -247,6 +247,7 @@ main {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
+  background: #07080a;
 }
 
 #mapCanvas,
@@ -257,8 +258,27 @@ main {
 }
 
 #mapCanvas {
+  position: relative;
+  z-index: 1;
   cursor: crosshair;
   touch-action: none;
+}
+
+/* Shared WebGL canvas while it is hosted as the bird's-eye map layer. */
+#mapWrap > #walkCanvas {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+#mapToolbar,
+#mapLoading {
+  z-index: 2;
+}
+
+#overlayField[hidden] {
+  display: none;
 }
 
 #mapCanvas.dragging {
@@ -285,6 +305,7 @@ main {
   position: absolute;
   left: 10px;
   bottom: 10px;
+  z-index: 2;
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;

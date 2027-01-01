@@ -135,6 +135,8 @@ export interface InspectorOptions {
   onSelect: (sc: SuperChunk, gx: number, gy: number) => void;
   onHover: (text: string | null) => void;
   onView: (cx: number, cy: number, radiusMeters: number) => void;
+  /** Called after each draw with the current view, for the WebGL bird's-eye layer. */
+  onDraw?: (view: { cx: number; cy: number; ppm: number; w: number; h: number }) => void;
 }
 
 export interface InspectorSelection {
@@ -151,6 +153,8 @@ const MIN_ZOOM = 0.45;
 const MAX_ZOOM = 16;
 /** Visible super-chunk limit: the minimum zoom adapts so large canvases stay under the caches. */
 const VIEW_SC_BUDGET = 360;
+/** Aerial preview meshes are heavier than tiles, so its minimum zoom keeps fewer chunks on screen. */
+const AERIAL_SC_BUDGET = 36;
 const TILE_CACHE_LIMIT = 600;
 const TILES_PER_FRAME = 4;
 /** Fixed column, dark floor, dark wall colours (packed inputs). */
@@ -173,6 +177,8 @@ export class Inspector {
   private cy = 64;
   private ppm = 3;
   overlay: OverlayId = 'kit';
+  /** 'aerial' = WebGL cutaway preview under this canvas; 'plan' = opaque 2D overlay tiles. */
+  viewMode: 'aerial' | 'plan' = 'aerial';
   showMarkers = true;
   showGrid = true;
   private selected: InspectorSelection | null = null;
@@ -205,7 +211,8 @@ export class Inspector {
 
   /** Smallest zoom allowed for this canvas: keeps visible super-chunks within the cache limits. */
   private minZoom(): number {
-    const byArea = Math.sqrt((this.w * this.h) / (VIEW_SC_BUDGET * 128 * 128));
+    const budget = this.viewMode === 'aerial' ? AERIAL_SC_BUDGET : VIEW_SC_BUDGET;
+    const byArea = Math.sqrt((this.w * this.h) / (budget * 128 * 128));
     return Math.max(MIN_ZOOM, byArea);
   }
 
@@ -253,6 +260,22 @@ export class Inspector {
     this.requestDraw();
   }
 
+  setViewMode(mode: 'aerial' | 'plan'): void {
+    if (this.viewMode === mode) return;
+    this.viewMode = mode;
+    const min = this.minZoom();
+    if (this.ppm < min) {
+      this.ppm = min;
+      this.notifyView(true);
+    }
+    this.requestDraw();
+  }
+
+  /** Redraw the map now (for example after a world override change). */
+  refresh(): void {
+    this.requestDraw();
+  }
+
   setSelection(sel: InspectorSelection | null): void {
     this.selected = sel;
     this.requestDraw();
@@ -268,6 +291,7 @@ export class Inspector {
     this.cx = gx + 0.5;
     this.cy = gy + 0.5;
     if (ppm !== undefined) this.ppm = Math.max(this.minZoom(), Math.min(MAX_ZOOM, ppm));
+    else this.ppm = Math.max(this.minZoom(), this.ppm);
     this.requestDraw();
     this.notifyView(true);
   }
@@ -892,8 +916,15 @@ export class Inspector {
     const ctx = this.ctx;
     if (!w || !this.active || this.w < 2 || this.h < 2) return;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.fillStyle = '#07080a';
-    ctx.fillRect(0, 0, this.w, this.h);
+    const aerial = this.viewMode === 'aerial';
+    this.tileDeferred = false;
+    if (aerial) {
+      // Transparent canvas: the WebGL bird's-eye layer shows through below the markers and grid.
+      ctx.clearRect(0, 0, this.w, this.h);
+    } else {
+      ctx.fillStyle = '#07080a';
+      ctx.fillRect(0, 0, this.w, this.h);
+    }
 
     // Visible super-chunk range.
     const [wl, wt] = this.worldOf(0, 0);
@@ -944,42 +975,44 @@ export class Inspector {
     }
 
     // Base tiles (1 px per metre). Crisp blocks when zoomed in, filtered when zoomed far out.
-    const smooth = ppm < 1.25;
-    ctx.imageSmoothingEnabled = smooth;
-    if (smooth) ctx.imageSmoothingQuality = 'high';
-    this.tilesThisDraw = 0;
-    this.tileDeferred = false;
-    for (const sc of visible) {
-      const [x0, y0] = this.screenOf(sc.sx * 128, sc.sy * 128);
-      const tile = this.tileFor(sc);
-      if (!tile) {
-        ctx.fillStyle = '#0b0d10';
-        ctx.fillRect(Math.round(x0), Math.round(y0), tileSize, tileSize);
-        continue;
-      }
-      ctx.drawImage(tile, Math.round(x0), Math.round(y0), tileSize, tileSize);
-    }
-    ctx.imageSmoothingEnabled = true;
-
-    // Room labels for the function overlay.
-    if (this.overlay === 'function' && ppm >= 1.6 && 128 * ppm >= 46) {
-      ctx.font = '600 9.5px ui-monospace, Menlo, Consolas, monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
+    if (!aerial) {
+      const smooth = ppm < 1.25;
+      ctx.imageSmoothingEnabled = smooth;
+      if (smooth) ctx.imageSmoothingQuality = 'high';
+      this.tilesThisDraw = 0;
+      this.tileDeferred = false;
       for (const sc of visible) {
-        for (const r of sc.rooms) {
-          const rw = (r.x1 - r.x0 + 1) * ppm;
-          const rh = (r.y1 - r.y0 + 1) * ppm;
-          const label = FUNCTION_SHORT[r.fn];
-          if (rw < label.length * 5.6 + 6 || rh < 12) continue;
-          const cxLocal = sc.sx * 128 + (r.x0 + r.x1 + 1) / 2;
-          const cyLocal = sc.sy * 128 + (r.y0 + r.y1 + 1) / 2;
-          const [px, py] = this.screenOf(cxLocal, cyLocal);
-          ctx.lineWidth = 2.5;
-          ctx.strokeStyle = 'rgba(6,8,10,0.82)';
-          ctx.strokeText(label, px, py);
-          ctx.fillStyle = 'rgba(255,255,255,0.92)';
-          ctx.fillText(label, px, py);
+        const [x0, y0] = this.screenOf(sc.sx * 128, sc.sy * 128);
+        const tile = this.tileFor(sc);
+        if (!tile) {
+          ctx.fillStyle = '#0b0d10';
+          ctx.fillRect(Math.round(x0), Math.round(y0), tileSize, tileSize);
+          continue;
+        }
+        ctx.drawImage(tile, Math.round(x0), Math.round(y0), tileSize, tileSize);
+      }
+      ctx.imageSmoothingEnabled = true;
+
+      // Room labels for the function overlay.
+      if (this.overlay === 'function' && ppm >= 1.6 && 128 * ppm >= 46) {
+        ctx.font = '600 9.5px ui-monospace, Menlo, Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const sc of visible) {
+          for (const r of sc.rooms) {
+            const rw = (r.x1 - r.x0 + 1) * ppm;
+            const rh = (r.y1 - r.y0 + 1) * ppm;
+            const label = FUNCTION_SHORT[r.fn];
+            if (rw < label.length * 5.6 + 6 || rh < 12) continue;
+            const cxLocal = sc.sx * 128 + (r.x0 + r.x1 + 1) / 2;
+            const cyLocal = sc.sy * 128 + (r.y0 + r.y1 + 1) / 2;
+            const [px, py] = this.screenOf(cxLocal, cyLocal);
+            ctx.lineWidth = 2.5;
+            ctx.strokeStyle = 'rgba(6,8,10,0.82)';
+            ctx.strokeText(label, px, py);
+            ctx.fillStyle = 'rgba(255,255,255,0.92)';
+            ctx.fillText(label, px, py);
+          }
         }
       }
     }
@@ -1043,7 +1076,7 @@ export class Inspector {
     }
 
     // Depth overlay: large depth labels in the middle of each super-chunk.
-    if (this.overlay === 'depth' && ppm >= 0.85) {
+    if (!aerial && this.overlay === 'depth' && ppm >= 0.85) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       for (const sc of visible) {
@@ -1066,7 +1099,7 @@ export class Inspector {
     }
 
     // Stability overlay chunk captions.
-    if (this.overlay === 'stability' && ppm * 32 >= 62) {
+    if (!aerial && this.overlay === 'stability' && ppm * 32 >= 62) {
       ctx.font = '600 9.5px ui-monospace, Menlo, Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -1124,6 +1157,7 @@ export class Inspector {
       ctx.restore();
     }
 
+    this.opts.onDraw?.({ cx: this.cx, cy: this.cy, ppm: this.ppm, w: this.w, h: this.h });
     if (this.tileDeferred) this.requestDraw();
   }
 
@@ -1140,7 +1174,8 @@ export class Inspector {
     const syOf = (wy: number): number => (wy - top) * ppm;
 
     // Sound sources: batch arcs per style so a room full of fixtures costs two fills, not hundreds.
-    if (ppm >= 1.25) {
+    // In the aerial preview they only appear when zoomed in, so they do not speckle the textures.
+    if (ppm >= (this.viewMode === 'aerial' ? 10 : 1.25)) {
       const showSteady = ppm >= 2;
       const def = this.humDefault;
       const buzz = this.humBuzz;

@@ -501,6 +501,57 @@ void main() {
 }`;
 
 /* ------------------------------------------------------------------ */
+/* Inspector map preview: cutaway LOD mesh with baked light map       */
+/* ------------------------------------------------------------------ */
+
+export const MAP_VS = `${HEAD}
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec4 aNrm;
+layout(location=2) in vec4 aTint;
+uniform mat4 uViewProj;
+out vec3 vPos;
+out vec3 vNrm;
+out vec3 vShade;
+out float vCap;
+void main() {
+  vPos = aPos;
+  vNrm = normalize(aNrm.xyz);
+  vShade = aTint.rgb * 2.0;
+  vCap = aTint.a;
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}`;
+
+export const MAP_FS = `${HEAD}
+${COMMON}
+${SURFACE_UV}
+uniform sampler2D uAlbedo;
+uniform sampler2D uLight;
+uniform float uTile;
+uniform vec3 uTint;
+uniform float uPrepSize;
+uniform vec2 uPrepOff;
+in vec3 vPos;
+in vec3 vNrm;
+in vec3 vShade;
+in float vCap;
+out vec4 oCol;
+void main() {
+  vec3 N = normalize(vNrm);
+  vec2 uv; vec3 T; vec3 B;
+  worldUV(vPos, N, uv, T, B);
+  vec3 alb = texture(uAlbedo, uv / uTile).rgb * uTint;
+  // Wall tops (tagged by the mesher) read as muted plaster; floors and wall faces keep their kit colour.
+  float isCap = vCap;
+  float lum = dot(alb, vec3(0.299, 0.587, 0.114));
+  alb = mix(alb, vec3(lum) * vec3(0.82, 0.78, 0.7), isCap * 0.7);
+  float dir = 0.86 + 0.14 * clamp(dot(N, vec3(-0.35, 0.82, -0.45)), -0.3, 1.0);
+  vec3 light = texture(uLight, (vPos.xz - uPrepOff) / uPrepSize).rgb * 2.0;
+  vec3 col = alb * light * vShade * dir * 0.78;
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  oCol = vec4(lin2srgb(col), 1.0);
+}`;
+
+/* ------------------------------------------------------------------ */
 /* SSAO + blur                                                         */
 /* ------------------------------------------------------------------ */
 

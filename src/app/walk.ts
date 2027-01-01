@@ -329,6 +329,16 @@ export class WalkMode {
     loader.subscribe((sc) => this.onScReady(sc));
   }
 
+  /** Resolves when the shared WebGL2 renderer is ready (or has failed to start). */
+  whenRendererReady(): Promise<void> {
+    return this.rendererReady;
+  }
+
+  /** Shared WebGL2 renderer, used by the Inspector's bird's-eye map preview. */
+  getRenderer(): WalkRenderer | null {
+    return this.renderer;
+  }
+
   private resetToSpawn(): void {
     const spawn = this.world.getSpawn();
     this.space = { kind: 'world' };
@@ -356,6 +366,8 @@ export class WalkMode {
   start(): void {
     if (this.running) return;
     this.running = true;
+    // The shared canvas may have been sized for the map preview; restore the Walk resolution.
+    this.resize();
     this.audio.setPaused(false);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -522,7 +534,7 @@ export class WalkMode {
       H = Math.max(180, Math.round((H * cap) / W));
       W = cap;
     }
-    if (this.cw === W && this.ch === H) return;
+    if (this.cw === W && this.ch === H && this.canvas.width === W && this.canvas.height === H) return;
     this.cw = W;
     this.ch = H;
     this.canvas.width = W;

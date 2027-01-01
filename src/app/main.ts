@@ -20,6 +20,7 @@ import {
   type InspectorSelection,
   type OverlayId,
 } from './inspector';
+import { MapPreview } from './mapPreview';
 import { library } from './materials';
 import { ScLoader } from './scLoader';
 import { WalkMode, type WalkStatus } from './walk';
@@ -50,6 +51,9 @@ const randomBtn = $<HTMLButtonElement>('randomBtn');
 
 const mapPane = $('mapPane');
 const walkPane = $('walkPane');
+const mapWrap = $('mapWrap');
+const viewSelect = $<HTMLSelectElement>('viewSelect');
+const overlayField = $('overlayField');
 const overlaySelect = $<HTMLSelectElement>('overlaySelect');
 const markersToggle = $<HTMLInputElement>('markersToggle');
 const gridToggle = $<HTMLInputElement>('gridToggle');
@@ -92,12 +96,17 @@ let lastStepNote = '';
 /* Inspector & walk                                                    */
 /* ------------------------------------------------------------------ */
 
+let mapPreview: MapPreview | null = null;
+
 const inspector = new Inspector($<HTMLCanvasElement>('mapCanvas'), {
   onSelect: (sc, gx, gy) => {
     selectCell(sc, gx, gy);
   },
   onHover: (text) => {
     hoverInfo.textContent = text ?? 'Hover or click a cell. Drag to pan, wheel to zoom.';
+  },
+  onDraw: (view) => {
+    mapPreview?.onView(view);
   },
   onView: (cx, cy, radius) => {
     try {
@@ -118,6 +127,9 @@ const walk = new WalkMode(walkCanvas, walkWrap, walkHudMain, walkHint, toastEl, 
   },
 });
 
+// Bird's-eye preview layer: shares the Walk canvas, graphics context and loaded textures.
+mapPreview = new MapPreview(walkCanvas, mapWrap, walkWrap, walk);
+
 /* ------------------------------------------------------------------ */
 /* Background super-chunk generation                                   */
 /* ------------------------------------------------------------------ */
@@ -132,6 +144,7 @@ function attachLoader(w: World): ScLoader {
   });
   inspector.setLoader(loader);
   walk.setLoader(loader);
+  mapPreview?.setLoader(loader);
   return loader;
 }
 
@@ -151,6 +164,18 @@ function renderLegend(): void {
   const chip = (color: string, label: string): string => `<span class="chip"><span class="swatch" style="background:${color}"></span>${esc(label)}</span>`;
   const grad = (gradient: string, lo: string, hi: string): string =>
     `<span class="chip"><span class="swatch" style="width:74px;background:${gradient}"></span>${esc(lo)} → ${esc(hi)}</span>`;
+
+  if (inspector.viewMode === 'aerial') {
+    chips.push(`<span class="chip">bird's-eye preview · real materials, cutaway walls</span>`);
+    if (inspector.showMarkers) {
+      chips.push(chip('#f0a63a', 'minor error'));
+      chips.push(chip('#ff5555', 'major error'));
+      chips.push(chip('#b47cf0', 'link trigger'));
+      chips.push(chip('#e8c547', 'entry'));
+    }
+    mapLegend.innerHTML = chips.join('');
+    return;
+  }
 
   if (ov === 'kit') {
     for (const id of KIT_IDS) chips.push(chip(kits[id].color, kits[id].name));
@@ -614,6 +639,8 @@ function doStepUnstable(): void {
     selectedChunk = world.getChunk(selected.cx, selected.cy);
     inspector.setSelection(selected);
   }
+  // A step can add grid overrides even with no selection: redraw so the aerial preview rebuilds.
+  inspector.refresh();
   renderLegend();
   renderPanel();
 }
@@ -676,6 +703,7 @@ function setMode(next: Mode): void {
   document.body.classList.toggle('mode-walk', mode === 'walk');
   if (mode === 'walk') {
     inspector.setActive(false);
+    mapPreview?.setActive(false);
     renderPanel();
     walk.start();
     // Return keyboard focus to the page so Shift toggles sprint right after clicking the Walk tab.
@@ -684,6 +712,7 @@ function setMode(next: Mode): void {
     walk.stop();
     inspector.setActive(true);
     inspector.setPlayer(lastStatus && lastStatus.space === 'world' ? { x: lastStatus.x, y: lastStatus.y, angle: lastStatus.angle } : null);
+    mapPreview?.setActive(true);
     renderPanel();
   }
 }
@@ -711,6 +740,7 @@ function loadWorld(): void {
   scLoader = attachLoader(world);
   inspector.setWorld(world);
   walk.setWorld(world);
+  mapPreview?.setWorld(world);
   // Select the entry super-chunk (or the super-chunk that holds the first entry).
   const spawn = world.getSpawn();
   const gx = Math.floor(spawn.x);
@@ -756,6 +786,16 @@ gridToggle.addEventListener('change', () => {
 });
 entryBtn.addEventListener('click', () => inspector.centerOnEntry());
 
+/** Aerial shows the textured cutaway preview and hides the 2D overlay tiles; plan shows them. */
+function applyMapView(): void {
+  const aerial = viewSelect.value !== 'plan';
+  overlayField.hidden = aerial;
+  inspector.setViewMode(aerial ? 'aerial' : 'plan');
+  mapPreview?.setAerial(aerial);
+  renderLegend();
+}
+viewSelect.addEventListener('change', applyMapView);
+
 walkSoundBtn.addEventListener('click', async () => {
   walkSoundBtn.blur();
   await walk.toggleSound();
@@ -780,6 +820,9 @@ renderLegend();
 scLoader = attachLoader(world);
 inspector.setWorld(world);
 walk.setWorld(world);
+mapPreview?.setWorld(world);
+applyMapView();
+mapPreview?.setActive(true);
 const bootSpawn = world.getSpawn();
 const bootSc = world.getSuperChunk(0, 0);
 selectCell(bootSc, Math.floor(bootSpawn.x), Math.floor(bootSpawn.y));
@@ -801,5 +844,5 @@ selectCell(bootSc, Math.floor(bootSpawn.x), Math.floor(bootSpawn.y));
 
 // Development-only handles for profiling in the browser console.
 if ((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV) {
-  (window as unknown as { __br?: unknown }).__br = { get world() { return world; }, inspector, walk, loader: () => scLoader };
+  (window as unknown as { __br?: unknown }).__br = { get world() { return world; }, get mapPreview() { return mapPreview; }, inspector, walk, loader: () => scLoader };
 }

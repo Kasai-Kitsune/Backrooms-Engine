@@ -94,8 +94,8 @@ export class ArchBuilder {
     return g;
   }
 
-  /** Add a raw triangle-soup quad. Tint is bounce light colour (linear, ~0.3..1.8). */
-  addQuad(matId: number, corners: Corner4, normal: V3, tint: V3): void {
+  /** Add a raw triangle-soup quad. Tint is bounce light colour (linear, ~0.3..1.8); aux4 is a free flag byte. */
+  addQuad(matId: number, corners: Corner4, normal: V3, tint: V3, aux4 = 0): void {
     const g = this.group(matId);
     const c = orient(corners, normal);
     const base = g.pos.length / 3;
@@ -105,10 +105,11 @@ export class ArchBuilder {
     const tr = Math.round(clamp(tint[0] * 0.5, 0, 1) * 255);
     const tg = Math.round(clamp(tint[1] * 0.5, 0, 1) * 255);
     const tb = Math.round(clamp(tint[2] * 0.5, 0, 1) * 255);
+    const ta = Math.round(clamp(aux4, 0, 1) * 255);
     for (let i = 0; i < 4; i++) {
       g.pos.push(c[i][0], c[i][1], c[i][2]);
       g.nrm.push(nx, ny, nz, 0);
-      g.aux.push(tr, tg, tb, 0);
+      g.aux.push(tr, tg, tb, ta);
     }
     g.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
   }
@@ -147,6 +148,7 @@ export class ArchBuilder {
         u8[bb + 16] = g.aux[i * 4];
         u8[bb + 17] = g.aux[i * 4 + 1];
         u8[bb + 18] = g.aux[i * 4 + 2];
+        u8[bb + 19] = g.aux[i * 4 + 3];
       }
       out.push({ matId, vertices: buf, indices: new Uint32Array(g.idx), bounds: b });
     }
