@@ -112,10 +112,10 @@ const MAX_LIGHTS = 24;
 const LENS_CAP = 640;
 const SHADOW_SIZE = 1024;
 const AMB_SCALE = 1.0;
-const HAZE: Vec3 = [0.13, 0.115, 0.075];
-const HAZE_LIN = 0.011;
-const HAZE_QUAD = 0.00042;
-const SCAT_GAIN = 1.0;
+const HAZE: Vec3 = [0.29, 0.245, 0.15];
+const HAZE_LIN = 0.019;
+const HAZE_QUAD = 0.0011;
+const SCAT_GAIN = 2.4;
 const EXPOSURE = 0.86;
 const BLOOM_STRENGTH = 0.5;
 const BLOOM_THRESHOLD = 1.25;
@@ -227,7 +227,7 @@ export class WalkRenderer {
 
     this.pArch = prog(SH.GBUF_ARCH_VS, SH.GBUF_ARCH_FS, 'gbufArch', [
       'uViewProj', 'uMirrorY', 'uAlbedo', 'uNormalT', 'uORMT', 'uWear', 'uTile', 'uTint', 'uRoughMul',
-      'uRoughAdd', 'uNormalStr', 'uWet', 'uWearMode', 'uUseWear', 'uPrepSize', 'uPrepOff',
+      'uRoughAdd', 'uNormalStr', 'uWet', 'uWearMode', 'uUseWear', 'uPrepSize', 'uPrepOff', 'uTime',
     ]);
     this.pProp = prog(SH.GBUF_PROP_VS, SH.GBUF_PROP_FS, 'gbufProp', [
       'uViewProj', 'uMirrorY', 'uAlbedo', 'uNormalT', 'uORMT', 'uArt', 'uTile', 'uTint', 'uRoughBase',
@@ -241,7 +241,7 @@ export class WalkRenderer {
     this.pLight = prog(SH.FS_VS, SH.LIGHT_FS, 'light', [
       'uAlbAO', 'uNrmRough', 'uEmis', 'uBounce', 'uDepth', 'uSSAO', 'uRefl', 'uShadow0', 'uShadow1',
       'uInvViewProj', 'uViewProjR', 'uShadowVP0', 'uShadowVP1', 'uCamPos', 'uLPos[0]', 'uLCol[0]', 'uLCount',
-      'uShadowIdx0', 'uShadowIdx1', 'uUseSSAO', 'uUseRefl', 'uAmbScale', 'uHaze', 'uHazeLin', 'uHazeQuad', 'uScatGain',
+      'uShadowIdx0', 'uShadowIdx1', 'uUseSSAO', 'uUseRefl', 'uAmbScale', 'uHaze', 'uHazeLin', 'uHazeQuad', 'uScatGain', 'uTime',
     ]);
     this.pBright = prog(SH.FS_VS, SH.BRIGHT_FS, 'bright', ['uSrc', 'uThreshold']);
     this.pBlur = prog(SH.FS_VS, SH.BLUR_FS, 'blur', ['uSrc', 'uDir']);
@@ -791,7 +791,7 @@ export class WalkRenderer {
     gl.bindVertexArray(null);
   }
 
-  private drawGBuffer(gb: GBufTarget, vp: Mat4, mirrorY: number, tiles: Array<{ o: Prepared; t: TileGPU }>, planes: Float32Array): void {
+  private drawGBuffer(gb: GBufTarget, vp: Mat4, mirrorY: number, tiles: Array<{ o: Prepared; t: TileGPU }>, planes: Float32Array, time: number): void {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, gb.fbo);
     gl.viewport(0, 0, gb.w, gb.h);
@@ -814,6 +814,7 @@ export class WalkRenderer {
     const au = this.pArch.u;
     gl.uniformMatrix4fv(au.uViewProj, false, vp);
     gl.uniform1f(au.uMirrorY, mirrorY);
+    gl.uniform1f(au.uTime, time);
     this.texUnit(4, this.zeroWearTex);
     for (const { o: prep, t: tile } of tiles) {
       const wear = this.wearTexture(prep);
@@ -917,6 +918,7 @@ export class WalkRenderer {
     sIdx0: number,
     sIdx1: number,
     mirrored: boolean,
+    time: number,
   ): void {
     const gl = this.gl;
     gl.useProgram(this.pLight.p);
@@ -947,6 +949,7 @@ export class WalkRenderer {
     gl.uniform1f(u.uHazeLin, HAZE_LIN);
     gl.uniform1f(u.uHazeQuad, HAZE_QUAD);
     gl.uniform1f(u.uScatGain, SCAT_GAIN);
+    gl.uniform1f(u.uTime, time);
     this.fsDraw(target, w, h);
   }
 
@@ -960,6 +963,7 @@ export class WalkRenderer {
     const H = this.H;
     const eye: Vec3 = [cam.x, cam.eyeY, cam.z];
     this.camPos = eye;
+    const timeS = frame.time % 100;
     const cp = Math.cos(cam.pitch);
     const sp = Math.sin(cam.pitch);
     const cy = Math.cos(cam.yaw);
@@ -1029,14 +1033,14 @@ export class WalkRenderer {
     }
 
     // Planar reflection: G-buffer + lighting + roughness mips (half res).
-    this.drawGBuffer(this.reflGB!, this.viewProjR, -1, tilesRefl, this.reflPlanes);
+    this.drawGBuffer(this.reflGB!, this.viewProjR, -1, tilesRefl, this.reflPlanes, timeS);
     const camR: Vec3 = [eye[0], -eye[1], eye[2]];
-    this.drawLighting(this.reflHDR!.fbo, this.w2, this.h2, this.reflGB!, camR, this.invViewProjR, 0, 0, this.whiteTex, -1, -1, true);
+    this.drawLighting(this.reflHDR!.fbo, this.w2, this.h2, this.reflGB!, camR, this.invViewProjR, 0, 0, this.whiteTex, -1, -1, true, timeS);
     this.texUnit(0, this.reflHDR!.tex);
     gl.generateMipmap(gl.TEXTURE_2D);
 
     // Main G-buffer.
-    this.drawGBuffer(this.gb, this.viewProj, 1, tilesMain, this.planes);
+    this.drawGBuffer(this.gb, this.viewProj, 1, tilesMain, this.planes, timeS);
 
     // SSAO at half res + depth-aware blur.
     gl.useProgram(this.pSSAO.p);
@@ -1057,7 +1061,7 @@ export class WalkRenderer {
     this.fsDraw(this.ssaoB!.fbo, this.w2, this.h2);
 
     // Main lighting.
-    this.drawLighting(this.hdr!.fbo, W, H, this.gb, eye, this.invViewProj, 1, 1, this.reflHDR!.tex, sIdx0, sIdx1, false);
+    this.drawLighting(this.hdr!.fbo, W, H, this.gb, eye, this.invViewProj, 1, 1, this.reflHDR!.tex, sIdx0, sIdx1, false, timeS);
 
     // Bloom (quarter res).
     gl.useProgram(this.pBright.p);
@@ -1082,7 +1086,7 @@ export class WalkRenderer {
     this.texUnit(1, this.bloomA!.tex);
     gl.uniform1f(this.pComposite.u.uBloomStrength, BLOOM_STRENGTH);
     gl.uniform1f(this.pComposite.u.uExposure, EXPOSURE);
-    gl.uniform1f(this.pComposite.u.uTime, frame.time % 100);
+    gl.uniform1f(this.pComposite.u.uTime, timeS);
     this.fsDraw(this.ldr!.fbo, W, H);
     gl.useProgram(this.pFXAA.p);
     this.texUnit(0, this.ldr!.tex);

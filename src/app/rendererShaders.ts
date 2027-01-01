@@ -46,6 +46,35 @@ vec3 octDecode(vec2 e) {
   if (v.y < 0.0) v.xz = (1.0 - abs(v.zx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.z >= 0.0 ? 1.0 : -1.0);
   return normalize(v);
 }
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash12(i);
+  float b = hash12(i + vec2(1.0, 0.0));
+  float c = hash12(i + vec2(0.0, 1.0));
+  float d = hash12(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm3(vec2 p) {
+  float s = 0.5 * vnoise(p);
+  s += 0.25 * vnoise(p * 2.03 + vec2(17.1, 9.2));
+  s += 0.125 * vnoise(p * 4.01 + vec2(3.7, 21.4));
+  return s / 0.875;
+}
+float fbm2(vec2 p) {
+  return fbm3(p) * 0.8889 + 0.1111 * vnoise(p * 8.05 + vec2(11.3, 5.9));
+}
 `;
 
 /** World-space UV + tangent frame for a face of the given normal (bevel-free axis mapping). */
@@ -107,6 +136,8 @@ uniform int uWearMode;
 uniform int uUseWear;
 uniform float uPrepSize;
 uniform vec2 uPrepOff;
+uniform float uMirrorY;
+uniform float uTime;
 in vec3 vPos;
 in vec3 vNrm;
 in vec3 vTint;
@@ -115,46 +146,228 @@ layout(location=1) out vec4 oNrmRough;
 layout(location=2) out vec4 oEmis;
 layout(location=3) out vec4 oBounce;
 void main() {
-  vec3 N = normalize(vNrm);
+  vec3 Nf = normalize(vNrm);
+  // Geometry normal before the reflection pass flips Y, so decals match in both passes.
+  vec3 Ng = Nf * vec3(1.0, uMirrorY, 1.0);
   vec2 uv; vec3 T; vec3 B;
-  worldUV(vPos, N, uv, T, B);
+  worldUV(vPos, Ng, uv, T, B);
   vec2 tuv = uv / uTile;
   vec3 alb = texture(uAlbedo, tuv).rgb * uTint;
   vec3 orm = texture(uORMT, tuv).rgb;
   vec3 nm = texture(uNormalT, tuv).xyz * 2.0 - 1.0;
   nm.xy *= uNormalStr;
-  vec3 nW = normalize(T * nm.x + B * nm.y + N * nm.z);
+  vec3 nW = normalize(T * nm.x + B * nm.y + Nf * nm.z);
   float rough = clamp(orm.g * uRoughMul + uRoughAdd, 0.04, 1.0);
 
+  float isWall = step(abs(Ng.y), 0.5);
+  float isFloor = step(0.5, Ng.y);
+
   float wear = 0.0;
-  float wet = 0.0;
+  float wetGrid = 0.0;
   if (uUseWear == 1) {
     vec2 wuv = (vPos.xz - uPrepOff) / uPrepSize;
-    if (uWearMode == 2) wuv -= vNrm.xz * 0.5;
+    if (uWearMode == 2) wuv -= Ng.xz * 0.5;
     vec4 w = texture(uWear, wuv);
-    if (uWearMode == 1) { wear = w.r; wet = w.g * uWet; }
+    if (uWearMode == 1) { wear = w.r; wetGrid = w.g; }
     else if (uWearMode == 2) { wear = w.b; }
     else if (uWearMode == 3) { wear = w.a; }
   }
+
+  vec2 fp = vPos.xz;
+  float dirtAmt = 0.0;
+  float moldAmt = 0.0;
+  float scuffAmt = 0.0;
+  float stainAmt = 0.0;
+  float ringAmt = 0.0;
+  float puddle = 0.0;
+  float dampAmt = 0.0;
+  float filmAmt = 0.0;
+  vec2 ripN = vec2(0.0);
+
+  /* -------- procedural wear and dirt decals (fixed seed, geometry aware) -------- */
+  if (uWearMode != 0) {
+    if (isWall > 0.5) {
+      float an = step(abs(Ng.z), abs(Ng.x)); // 1 when the face runs along Z (normal +-X)
+      float u = mix(vPos.x, vPos.z, an);
+      float side = mix(sign(Ng.z), sign(Ng.x), an);
+      float face = mix(2.0, 5.0, an) + side;
+      float y = vPos.y;
+      float cu = floor(u);
+      float lu = u - cu;
+      // Runoff streaks and blotchy grime, continuous across cells.
+      float st = fbm3(vec2(u * 7.5 + face * 13.7, y * 0.55));
+      float drip = smoothstep(0.47, 0.74, st);
+      float cl = fbm2(vec2(u * 1.15 + face * 5.1, y * 1.15));
+      float grime = smoothstep(0.44, 0.78, cl) * 0.8;
+      float md = fbm2(vec2(u * 3.3 + face * 7.7, y * 3.3));
+      float mold = smoothstep(0.48, 0.78, md) * (1.0 - smoothstep(0.05, 1.25, y)) * 1.0;
+      // Scuff band around hip height, gated per 1 m cell with soft edges.
+      vec2 hc = hash22(vec2(cu * 1.7 + face * 19.0, 4.0));
+      float win = smoothstep(0.0, 0.16, lu) * smoothstep(0.0, 0.16, 1.0 - lu);
+      float bt = (y - 0.85) / 0.24;
+      float band = exp(-bt * bt);
+      float sc = fbm2(vec2(u * 3.2 + face * 3.3, y * 11.0));
+      float scuff = smoothstep(0.58, 0.8, sc) * band * win * (0.3 + 0.7 * step(hc.x, 0.62)) * 0.9;
+      // Leak drip runs from an upper wall point, anchored per 1 m cell.
+      float dx = (cu + 0.2 + 0.6 * hc.y) - u;
+      float top = 1.55 + 1.35 * hash12(vec2(cu * 2.3 + face * 5.9, 9.0));
+      float len = 0.75 + 1.25 * hash12(vec2(cu * 3.9 + face * 2.7, 21.0));
+      float fall = smoothstep(top - len, top, y) * (1.0 - smoothstep(top, top + 0.05, y));
+      float down = clamp((top - y) / max(len, 0.1), 0.0, 1.0);
+      float wv = 0.02 + 0.035 * down;
+      float runOn = step(hc.y, 0.32);
+      float dg = exp(-(dx * dx) / (wv * wv)) * fall * runOn;
+      float dHalo = exp(-(dx * dx) / (wv * wv * 7.0)) * fall * runOn;
+      dirtAmt = clamp(grime * 0.85 + drip * 0.6 + dg * 0.95 + dHalo * 0.5, 0.0, 1.0);
+      moldAmt = clamp(mold + grime * 0.3, 0.0, 1.0);
+      scuffAmt = clamp(scuff, 0.0, 1.0);
+      if (uWet > 0.5) {
+        // Condensation film on glazed tile walls (pool rooms).
+        float film = smoothstep(0.48, 0.8, fbm3(vec2(u * 4.6 + face * 3.0, y * 0.85 + 3.0)));
+        filmAmt = film * 0.6;
+        dirtAmt = max(dirtAmt, (dg + dHalo * 0.5) * 0.4);
+      }
+    } else if (isFloor > 0.5) {
+      float dA = fbm2(fp * 0.42 + vec2(5.3, 11.7));
+      float dB = fbm2(fp * 1.7 + vec2(2.1, 9.4));
+      float grime = smoothstep(0.42, 0.76, dA) * (0.55 + 0.6 * dB);
+      // Damp and standing-water field: puddles on hard floors, dark damp patches on soft ones.
+      float pf = fbm2(fp * 0.17 + vec2(3.7, 8.1)) + 0.16 * (fbm2(fp * 0.75 + vec2(13.0, 4.0)) - 0.5);
+      float hard = step(0.5, uWet);
+      float th = mix(0.535, 0.55, hard);
+      float patchW = smoothstep(th, th + mix(0.055, 0.022, hard), pf);
+      puddle = max(patchW * hard, wetGrid * hard);
+      dampAmt = max(patchW * (1.0 - hard), wetGrid * 0.6 * (1.0 - hard));
+      // Per 1 m cell marks: dried spill rings, scuff / skid marks, gum specks.
+      vec2 ci = floor(fp);
+      vec2 lf = fp - ci;
+      vec2 h = hash22(ci * 1.37 + 5.0);
+      vec2 hb = hash22(ci * 2.11 + 17.0);
+      vec2 hc = hash22(ci * 3.17 + 9.0);
+      vec2 c1 = vec2(0.3 + 0.4 * hb.x, 0.3 + 0.4 * hb.y);
+      float r1 = 0.09 + 0.11 * h.x;
+      vec2 v1 = lf - c1;
+      float d1 = length(v1) + (vnoise(fp * 13.0) - 0.5) * 0.05;
+      float on1 = step(h.y, 0.25);
+      float ring = (1.0 - smoothstep(r1 * 0.84, r1, d1)) * smoothstep(r1 * 0.55, r1 * 0.8, d1) * on1;
+      float fill = (1.0 - smoothstep(r1 * 0.35, r1, d1)) * on1;
+      float ang = hc.x * 6.2831853;
+      vec2 c2 = vec2(0.33 + 0.34 * h.x, 0.33 + 0.34 * h.y);
+      vec2 dv = lf - c2;
+      float along = dv.x * cos(ang) + dv.y * sin(ang);
+      float across = -dv.x * sin(ang) + dv.y * cos(ang);
+      float sl = 0.14 + 0.17 * hb.x;
+      float sw = 0.02 + 0.032 * hb.y;
+      float scuff = exp(-(along * along) / (sl * sl) - (across * across) / (sw * sw)) * step(0.6, hc.y);
+      vec2 c3 = vec2(0.2 + 0.6 * hb.y, 0.2 + 0.6 * hc.x);
+      float d3 = length(lf - c3);
+      float speck = (1.0 - smoothstep(0.012, 0.022, d3)) * step(0.78, hc.x);
+      dirtAmt = clamp(grime * 0.9 + ring * 0.6 + fill * 0.32 + speck * 0.7, 0.0, 1.0);
+      scuffAmt = clamp(scuff * 0.85, 0.0, 1.0);
+    } else {
+      // Ceiling: water stain rings and dust on a 2 m block grid.
+      vec2 cb = fp * 0.5;
+      vec2 ci = floor(cb);
+      vec2 lf = (cb - ci) * 2.0;
+      vec2 h = hash22(ci * 1.91 + 41.0);
+      float on = step(hash12(ci * 5.7 + 3.0), 0.26);
+      vec2 c = vec2(0.6 + 0.8 * h.x, 0.6 + 0.8 * h.y);
+      float R = 0.17 + 0.26 * hash12(ci * 3.3 + 7.0);
+      vec2 dv = lf - c;
+      float wob = 1.0 + (fbm2(fp * 2.6 + 2.0) - 0.5) * 0.7;
+      float dd = length(dv) / wob;
+      float rim = (1.0 - smoothstep(R * 0.8, R, dd)) * smoothstep(R * 0.6, R * 0.86, dd) * on;
+      float inner = (1.0 - smoothstep(R * 0.22, R * 0.9, dd)) * on;
+      float rim2 = (1.0 - smoothstep(R * 0.46, R * 0.54, dd)) * smoothstep(R * 0.38, R * 0.48, dd) * on;
+      float brk = 0.4 + 0.6 * smoothstep(0.3, 0.7, vnoise(fp * 2.7 + ci * 3.0 + 7.0));
+      ringAmt = clamp((rim + rim2 * 0.35) * brk, 0.0, 1.0);
+      float dust = smoothstep(0.46, 0.85, fbm2(fp * 0.55 + vec2(9.0, 4.0)));
+      stainAmt = clamp(inner * 0.7 * (0.65 + 0.35 * brk) + ringAmt * 0.5, 0.0, 1.0);
+      dirtAmt = dust * 0.55;
+    }
+  }
+
+  /* -------- engine wear marks (damp patches, stains, worn paths, scuffs, mold) -------- */
   if (wear > 0.002) {
-    float w = clamp(wear, 0.0, 1.0);
+    float breakup = 0.7 + 0.6 * vnoise(fp * 2.7 + vPos.y * 1.9 + 4.0);
+    float w = clamp(wear * breakup, 0.0, 1.0);
     float l = dot(alb, vec3(0.299, 0.587, 0.114));
-    vec3 dirty = mix(alb, vec3(l) * vec3(0.7, 0.63, 0.5), 0.55) * 0.7;
-    alb = mix(alb, dirty, w);
-    rough = mix(rough, min(rough, 0.5), w * 0.35);
+    if (uWearMode == 3) {
+      alb = mix(alb, alb * vec3(0.6, 0.45, 0.25) + vec3(0.022, 0.015, 0.006), w * 0.85);
+      rough = mix(rough, min(rough, 0.72), w * 0.25);
+    } else if (uWearMode == 2) {
+      vec3 dirty = mix(alb, vec3(l) * vec3(0.5, 0.55, 0.42), 0.6) * 0.6;
+      alb = mix(alb, dirty, w * 0.85);
+      rough = mix(rough, min(rough, 0.55), w * 0.3);
+    } else {
+      vec3 dirty = mix(alb, vec3(l) * vec3(0.7, 0.63, 0.5), 0.55) * 0.66;
+      alb = mix(alb, dirty, w * 0.85);
+      rough = mix(rough, min(rough, 0.5), w * 0.35);
+    }
   }
-  if (wet > 0.002) {
-    float w = clamp(wet, 0.0, 1.0);
-    alb *= 1.0 - 0.32 * w;
-    rough = mix(rough, 0.05, w * 0.9);
+
+  /* -------- apply decal layers -------- */
+  if (stainAmt > 0.002) {
+    vec3 stain = alb * vec3(0.66, 0.5, 0.3) + vec3(0.022, 0.015, 0.006);
+    alb = mix(alb, stain, clamp(stainAmt * 0.85, 0.0, 0.85));
+    alb *= 1.0 - 0.2 * ringAmt;
+    rough = mix(rough, min(rough, 0.78), stainAmt * 0.35);
   }
-  // Splash grime along wall bases: darker, slightly glossy band fading up to ~0.85 m.
-  if (abs(N.y) < 0.5) {
-    float baseG = 1.0 - smoothstep(0.0, 0.85, vPos.y);
-    float mott = 0.85 + 0.15 * orm.r;
-    alb *= mix(1.0, 0.58 * mott, baseG * 0.9);
-    rough = mix(rough, min(rough, 0.55), baseG * 0.45);
+  if (dirtAmt > 0.002) {
+    float l = dot(alb, vec3(0.299, 0.587, 0.114));
+    vec3 dirty = mix(alb, vec3(l) * vec3(0.74, 0.67, 0.52), 0.6) * 0.7;
+    alb = mix(alb, dirty, clamp(dirtAmt * 0.8, 0.0, 1.0));
+    rough = mix(rough, min(rough, 0.55), dirtAmt * 0.22);
   }
+  if (moldAmt > 0.002) {
+    vec3 mdl = alb * vec3(0.34, 0.4, 0.3) + vec3(0.004, 0.007, 0.003);
+    alb = mix(alb, mdl, clamp(moldAmt * 0.72, 0.0, 0.85));
+  }
+  if (scuffAmt > 0.002) {
+    vec3 sc = alb * 0.3 + vec3(0.035, 0.032, 0.028) * (0.5 + orm.r);
+    alb = mix(alb, sc, clamp(scuffAmt * 0.72, 0.0, 0.85));
+  }
+  // Splash grime and a dried tide line along wall bases.
+  if (isWall > 0.5 && uWearMode != 0) {
+    float an2 = step(abs(Ng.z), abs(Ng.x));
+    float wu = mix(vPos.x, vPos.z, an2);
+    float baseG = 1.0 - smoothstep(0.0, 0.95, vPos.y);
+    float mott = 0.72 + 0.28 * vnoise(vec2(wu * 8.0, vPos.y * 2.4)) * (0.6 + 0.4 * orm.r);
+    alb *= mix(1.0, 0.5, baseG * mott * 0.95);
+    rough = mix(rough, min(rough, 0.5), baseG * 0.5);
+    float td = (vPos.y - 0.2 - 0.07 * (orm.r - 0.5)) / 0.035;
+    alb *= 1.0 - 0.15 * exp(-td * td) * (0.5 + mott * 0.5);
+  }
+  if (filmAmt > 0.002) {
+    rough = mix(rough, 0.06, filmAmt);
+    alb *= 1.0 - 0.12 * filmAmt;
+  }
+  if (dampAmt > 0.002) {
+    alb *= mix(vec3(1.0), vec3(0.56, 0.545, 0.51), clamp(dampAmt, 0.0, 1.0));
+    rough = mix(rough, min(rough, 0.58), dampAmt * 0.4);
+  }
+  if (puddle > 0.002) {
+    float w = clamp(puddle, 0.0, 1.0);
+    alb *= mix(vec3(1.0), vec3(0.5, 0.54, 0.58), w * 0.86);
+    rough = mix(rough, 0.028, w * 0.97);
+    // Animated drops: expanding ripple rings on the water film, plus a slow shimmer.
+    vec2 rc = fp / 3.2;
+    vec2 rci = floor(rc);
+    vec2 rlf = (rc - rci - 0.5) * 3.2;
+    vec2 rh = hash22(rci * 2.3 + 29.0);
+    float rp = 1.6 + 2.0 * rh.x;
+    float rph = fract(uTime / rp + rh.y);
+    vec2 rcen = (hash22(rci * 4.1 + 7.0) - 0.5) * 0.9;
+    vec2 rdv = rlf - rcen;
+    float rdist = length(rdv);
+    float rr = rph * 0.75;
+    float rb = (rdist - rr) * 7.5;
+    float wave = sin((rdist - rr) * 34.0) * exp(-rb * rb) * (1.0 - rph) * (1.0 - rph);
+    float shim = 0.035 * sin(fp.x * 5.3 + uTime * 1.1) * cos(fp.y * 4.7 - uTime * 0.9);
+    ripN = (rdv / max(rdist, 0.03)) * wave + vec2(shim, -0.7 * shim);
+    nW = normalize(nW + vec3(ripN.x, 0.0, ripN.y) * 0.6 * w);
+  }
+
   oAlbAO = vec4(lin2srgb(alb), 1.0);
   oNrmRough = vec4(octEncode(nW), rough, 0.0);
   oEmis = vec4(0.0, 0.0, 0.0, 1.0);
@@ -229,6 +442,11 @@ void main() {
     nW = normalize(T * nm.x + B * nm.y + N * nm.z);
     rough = clamp(uRoughBase + (orm.g - 0.5) * 0.22, 0.05, 1.0);
     emis = alb * uEmissive;
+    // Light grime mottling and floor-contact dirt so props sit in the room.
+    float gn = fbm3(vec2(vPos.x * 2.1 + vPos.z * 1.7, vPos.y * 2.3) + 3.0);
+    alb *= 0.84 + 0.28 * gn;
+    float low = 1.0 - smoothstep(0.0, 0.34, vPos.y);
+    alb *= 1.0 - 0.24 * low * (0.55 + 0.45 * gn);
   }
   oAlbAO = vec4(lin2srgb(alb), 1.0);
   oNrmRough = vec4(octEncode(nW), rough, metal);
@@ -390,6 +608,7 @@ uniform vec3 uHaze;
 uniform float uHazeLin;
 uniform float uHazeQuad;
 uniform float uScatGain;
+uniform float uTime;
 in vec2 vUv;
 out vec4 oCol;
 
@@ -437,7 +656,9 @@ void main() {
   float fres = pow(1.0 - NoV, 5.0);
   col += bounce * uAmbScale * mix(0.04, 0.55, fres) * (1.0 - rough) * ao;
 
-  float dist = length(P - uCamPos);
+  vec3 rd = P - uCamPos;
+  float rayLen = length(rd);
+  vec3 rdn = rd / max(rayLen, 1e-3);
   vec3 scat = vec3(0.0);
   for (int i = 0; i < NL; i++) {
     if (i >= uLCount) break;
@@ -448,12 +669,17 @@ void main() {
     if (d2 > rad * rad) continue;
     float d = sqrt(d2);
     vec3 L = lv / d;
+    // Haze in-scatter: glow around the lamp along the view ray, fading with distance.
+    vec3 cv = lp.xyz - uCamPos;
+    float tp = clamp(dot(cv, rdn), 0.0, rayLen);
+    vec3 cp = cv - rdn * tp;
+    float halo = 1.0 / (1.0 + dot(cp, cp) * 1.5);
+    halo *= halo;
+    scat += uLCol[i].rgb * uLCol[i].w * halo * smoothstep(0.0, 1.0, tp) * exp(-tp * 0.03);
     float ndl = max(dot(N, L), 0.0);
     float win = clamp(1.0 - d2 / (rad * rad), 0.0, 1.0);
     win *= win;
     float atten = win / (1.0 + 0.5 * d2);
-    // Haze in-scatter: broad, soft glow around live lamps.
-    scat += uLCol[i].rgb * uLCol[i].w * exp(-d * 0.2) * 0.03;
     if (ndl <= 0.0) continue;
     float sh = 1.0;
     if (i == uShadowIdx0) sh = shadowTap(uShadow0, uShadowVP0, P, N);
@@ -475,7 +701,8 @@ void main() {
 
   // Planar floor reflection (wet / glossy floors), blurred by roughness via mip level.
   if (uUseRefl == 1 && N.y > 0.55 && P.y < 0.9 && rough < 0.82) {
-    vec4 rc = uViewProjR * vec4(P + vec3(0.0, 0.012, 0.0), 1.0);
+    // Normal tilt (puddle ripples) wobbles the reflected image.
+    vec4 rc = uViewProjR * vec4(P + vec3(N.x * 0.55, 0.012, N.z * 0.55), 1.0);
     if (rc.w > 0.0) {
       vec2 ruv = rc.xy / rc.w * 0.5 + 0.5;
       if (ruv.x > 0.0 && ruv.x < 1.0 && ruv.y > 0.0 && ruv.y < 1.0) {
@@ -491,9 +718,12 @@ void main() {
 
   col += emis;
 
-  // Exponential haze with lamp in-scatter.
-  float ext = exp(-(dist * uHazeLin + dist * dist * uHazeQuad));
-  vec3 haze = uHaze + scat * uScatGain;
+  // Exponential haze with drifting fog banks and lamp in-scatter.
+  float fn = vnoise(P.xz * 0.065 + vec2(uTime * 0.035, 0.0)) * 0.6 + vnoise(P.xz * 0.17 + vec2(-uTime * 0.055, 4.2)) * 0.4;
+  float dens = 0.62 + 0.78 * fn;
+  float od = (rayLen * uHazeLin + rayLen * rayLen * uHazeQuad) * dens;
+  float ext = exp(-od);
+  vec3 haze = uHaze * (0.88 + 0.24 * fn) + scat * (0.036 * uScatGain);
   col = col * ext + haze * (1.0 - ext);
   oCol = vec4(col, 1.0);
 }`;

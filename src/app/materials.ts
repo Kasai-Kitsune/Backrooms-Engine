@@ -64,7 +64,7 @@ const SURFACE_RULES: Record<string, SurfaceRule> = {
   'wall:tile': { set: 'floor_tiles_08', tile: 1.25, roughMul: 0.55, normalStrength: 0.9, wear: 2, skirt: true },
   'wall:block': { set: 'cinderblock', tile: 1.6, roughMul: 1.0, normalStrength: 1.0, wear: 2, skirt: true },
   'wall:concrete': { set: 'concrete_wall_008', tile: 2.7, roughMul: 0.95, normalStrength: 0.85, wear: 2, skirt: true },
-  'wall:pooltile': { set: 'rounded_square_tiled_wall', tile: 0.9, roughMul: 0.42, normalStrength: 1.0, wear: 2, skirt: false },
+  'wall:pooltile': { set: 'rounded_square_tiled_wall', tile: 0.9, roughMul: 0.42, normalStrength: 1.0, wear: 2, wet: true, skirt: false },
   'floor:carpet': { set: 'dirty_carpet', tile: 1.8, roughMul: 1.0, normalStrength: 1.0, wear: 1 },
   'floor:vinyl': { set: 'linoleum_brown', tile: 2.0, roughMul: 0.6, normalStrength: 0.55, wear: 1, wet: true },
   'floor:tile': { set: 'rounded_square_tiled_wall', tile: 1.1, roughMul: 0.42, normalStrength: 1.0, wear: 1, wet: true },
